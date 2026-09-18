@@ -2111,7 +2111,23 @@ class ControlWindow(QMainWindow):
             # marks unverified — so a label reading only the stem would let the
             # user drive their rig off an experimental station without knowing
             # which one is playing (`project_forgeplayer_station_collapse`).
-            for fset in entry.funscript_sets:
+            #
+            # Offer the sets the stim synth can actually play, which is what
+            # the select picker offers — the two must not disagree about what
+            # counts as a stim source (`feedback_forgeplayer_reporting_must_
+            # match_actual`). A bundle also ships per-toy and multi-axis
+            # stations, whose L0 file is not an e-stim set. Whatever is
+            # CURRENTLY dispatched is always listed even if it wouldn't be
+            # offered, because this combo's first job is to report the truth;
+            # dropping the live pick would leave it reading "None (silent
+            # stim)" while the rig was running.
+            current = choices.funscript_set if choices else None
+            offered = [
+                fset for fset in entry.funscript_sets
+                if fset.is_stim_playable
+                or (current is not None and fset.key == current.key)
+            ]
+            for fset in offered:
                 sc.addItem(f"{fset.display_label}  {source_tag}", ("fs", fset.key))
             for a in entry.audio_tracks:
                 sc.addItem(f"{a.filename}  (audio)", ("audio", a.path))

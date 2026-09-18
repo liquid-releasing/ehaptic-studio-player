@@ -32,6 +32,7 @@ from PySide6.QtWidgets import QComboBox
 
 from app.control_window import ControlWindow
 from app.library.catalog import AudioVariant, FunscriptSet, SceneCatalogEntry, VideoVariant
+from app.select_picker import SelectionChoices
 
 
 def _win(entry, choices=None):
@@ -123,3 +124,88 @@ def test_a_scene_with_sources_is_unaffected(qapp, tmp_path):
     assert vc.isEnabled() and sc.isEnabled()
     assert "Browse" not in sc.currentText()
     assert sc.currentText().startswith("clip")
+
+
+# ── The Stim source combo and the picker must agree ──────────────────────────
+#
+# A `.forge` bundle carries a set per device station. The select picker offers
+# only the ones the stim synth can play; the combo listed ALL of them, so the
+# two disagreed about what counts as a stim source. Found in the 2026-09-18
+# dogfood pre-flight (`project_forgeplayer_station_collapse`).
+
+
+def _bundle_scene(tmp_path, *stations):
+    folder = tmp_path / "Bundle"
+    folder.mkdir(exist_ok=True)
+    entry = SceneCatalogEntry(folder_path=str(folder), name="Scene",
+                              bundle_path=str(folder / "Scene.forge"))
+    entry.videos.append(VideoVariant(path=str(folder / "Scene.mp4")))
+    for sid in stations:
+        entry.funscript_sets.append(FunscriptSet(
+            base_stem="Scene", station=sid,
+            main_path=str(folder / "motion.funscript"),
+            channels={"alpha": str(folder / "stations" / sid / "Scene.alpha.funscript")},
+        ))
+    return entry
+
+
+def _stim_items(sc):
+    return [sc.itemText(i) for i in range(sc.count())]
+
+
+def test_every_estim_station_is_offered_as_a_stim_source(qapp, tmp_path):
+    entry = _bundle_scene(tmp_path, "estim3p", "focstim", "focstim4p")
+    _, sc = _refresh(_win(entry, SelectionChoices(
+        funscript_set=entry.funscript_sets[0])))
+
+    items = "\n".join(_stim_items(sc))
+    assert "E-Stim \u00b7 3-phase" in items
+    assert "FOC-Stim \u00b7 direct current control (experimental)" in items
+    assert "FOC-Stim \u00b7 4-phase (experimental)" in items
+
+
+def test_a_station_the_synth_cannot_play_is_not_offered(qapp, tmp_path):
+    """A bundle also ships multi-axis and per-toy stations. Listing them here
+    while the picker hides them made the two screens disagree."""
+    entry = _bundle_scene(tmp_path, "estim3p", "tcode", "handy")
+    _, sc = _refresh(_win(entry, SelectionChoices(
+        funscript_set=entry.funscript_sets[0])))
+
+    items = "\n".join(_stim_items(sc))
+    assert "E-Stim" in items
+    assert "TCode" not in items
+    assert "Handy" not in items
+
+
+def test_a_dispatched_set_is_listed_even_when_it_would_not_be_offered(qapp,
+                                                                     tmp_path):
+    """The combo's first job is to report what IS playing. Filtering out the
+    live pick would leave it reading "None (silent stim)" with the rig
+    running \u2014 exactly the divergence
+    `feedback_forgeplayer_reporting_must_match_actual` is about."""
+    entry = _bundle_scene(tmp_path, "estim3p", "tcode")
+    tcode = next(f for f in entry.funscript_sets if f.station == "tcode")
+    _, sc = _refresh(_win(entry, SelectionChoices(funscript_set=tcode)))
+
+    assert "TCode" in sc.currentText()
+    assert sc.currentData() == ("fs", "tcode:Scene")
+
+
+def test_the_combo_selects_the_station_that_is_playing(qapp, tmp_path):
+    """Selecting by stem alone matched all three sets and highlighted
+    whichever came first."""
+    entry = _bundle_scene(tmp_path, "estim3p", "focstim", "focstim4p")
+    picked = next(f for f in entry.funscript_sets if f.station == "focstim4p")
+    _, sc = _refresh(_win(entry, SelectionChoices(funscript_set=picked)))
+
+    assert sc.currentData() == ("fs", "focstim4p:Scene")
+    assert "4-phase" in sc.currentText()
+
+
+def test_a_station_less_set_still_reads_as_just_its_stem(qapp, tmp_path):
+    """The common case, and it must look exactly as it always did."""
+    entry = _scene(tmp_path, funscript=True)
+    _, sc = _refresh(_win(entry, SelectionChoices(
+        funscript_set=entry.funscript_sets[0])))
+
+    assert sc.currentText() == "clip  (funscript)"
