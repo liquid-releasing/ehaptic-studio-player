@@ -1929,7 +1929,7 @@ class ControlWindow(QMainWindow):
             )
             return
         from dataclasses import replace  # noqa: PLC0415
-        if not any(f.base_stem == fset.base_stem
+        if not any(f.key == fset.key
                    for f in self._current_entry.funscript_sets):
             self._current_entry.funscript_sets.append(fset)
         self._current_choices = replace(
@@ -1939,6 +1939,7 @@ class ControlWindow(QMainWindow):
             "browse.stim_resolved",
             path=path,
             base_stem=fset.base_stem,
+            station=fset.station or "-",
             # The folder is the diagnostic part: a browsed set and the scene's
             # own set can share a base stem, so the stem alone cannot tell them
             # apart in a log. Found while trying to verify this very fix.
@@ -2104,8 +2105,14 @@ class ControlWindow(QMainWindow):
             # would, and the label should say what's actually driving
             # playback, not just "some funscript".
             source_tag = "(forge)" if entry.bundle_path else "(funscript)"
+            # `display_label` names the STATION a bundle's set was rendered for.
+            # A bundle ships the same channel names three times — clamped for
+            # restim (estim3p) and twice for FOC-Stim, whose limits FunscriptForge
+            # marks unverified — so a label reading only the stem would let the
+            # user drive their rig off an experimental station without knowing
+            # which one is playing (`project_forgeplayer_station_collapse`).
             for fset in entry.funscript_sets:
-                sc.addItem(f"{fset.base_stem}  {source_tag}", ("fs", fset.base_stem))
+                sc.addItem(f"{fset.display_label}  {source_tag}", ("fs", fset.key))
             for a in entry.audio_tracks:
                 sc.addItem(f"{a.filename}  (audio)", ("audio", a.path))
             # Reflect the current dispatch: a picked audio file wins, else the
@@ -2114,7 +2121,7 @@ class ControlWindow(QMainWindow):
             if choices and choices.audio is not None:
                 sel = ("audio", choices.audio.path)
             elif choices and choices.funscript_set is not None:
-                sel = ("fs", choices.funscript_set.base_stem)
+                sel = ("fs", choices.funscript_set.key)
             for i in range(sc.count()):
                 if sc.itemData(i) == sel:
                     sc.setCurrentIndex(i)
@@ -2127,12 +2134,12 @@ class ControlWindow(QMainWindow):
     def _current_stim_source_path(self) -> str | None:
         """A representative file path for whatever is driving the haptics.
 
-        An audio pick is one file. A funscript SET is several — main track plus
-        channels — so report `main_path` when there is one, else any channel:
-        they share a folder, which is the part that tells the user where this
-        came from. A set browsed in from outside the scene folder often has no
-        main track at all (an e-stim export is all channels), so falling back to
-        a channel is the normal case, not an edge case.
+        An audio pick is one file. A funscript SET is several, sharing a folder,
+        and the folder is the part that tells the user where this came from —
+        so the set answers with `representative_path`, which names a CHANNEL for
+        a bundle station (every station borrows the same top-level
+        `motion.funscript`, so reporting that would name one file for all nine)
+        and the main track otherwise.
         """
         choices = self._current_choices
         if choices is None:
@@ -2142,12 +2149,7 @@ class ControlWindow(QMainWindow):
         fset = choices.funscript_set
         if fset is None:
             return None
-        if fset.main_path:
-            return fset.main_path
-        for ch in sorted(fset.channels):
-            if fset.channels[ch]:
-                return fset.channels[ch]
-        return None
+        return fset.representative_path
 
     @staticmethod
     def _video_variant_label(v) -> str:
@@ -2190,7 +2192,7 @@ class ControlWindow(QMainWindow):
             audio = next((a for a in self._current_entry.audio_tracks if a.path == key), None)
             self._current_choices = replace(self._current_choices, audio=audio, funscript_set=None)
         elif kind == "fs":
-            fset = next((f for f in self._current_entry.funscript_sets if f.base_stem == key), None)
+            fset = next((f for f in self._current_entry.funscript_sets if f.key == key), None)
             self._current_choices = replace(self._current_choices, audio=None, funscript_set=fset)
         else:  # none
             self._current_choices = replace(self._current_choices, audio=None, funscript_set=None)
@@ -3403,13 +3405,14 @@ class ControlWindow(QMainWindow):
                     scene=entry.name, path=choices.audio.path,
                 )
             if choices.funscript_set is not None and not any(
-                f.base_stem == choices.funscript_set.base_stem
+                f.key == choices.funscript_set.key
                 for f in entry.funscript_sets
             ):
                 entry.funscript_sets.append(choices.funscript_set)
                 DebugLog.record(
                     "library.activate.grafted_funscript_set",
                     scene=entry.name, base_stem=choices.funscript_set.base_stem,
+                    station=choices.funscript_set.station or "-",
                 )
 
         # Persist the picks — auto-save on every successful activation.
@@ -3578,6 +3581,12 @@ class ControlWindow(QMainWindow):
                 slot=1,
                 source="funscript_set",
                 base_stem=choices.funscript_set.base_stem,
+                # WHICH station's clamping is driving the rig. A bundle ships
+                # `alpha`/`beta` three times over; without this the log cannot
+                # distinguish restim's verified estim3p from an experimental
+                # FOC-Stim set (`project_forgeplayer_station_collapse`).
+                station=choices.funscript_set.station or "-",
+                station_experimental=choices.funscript_set.is_experimental_station,
                 # The audio branch above logs `path`; this one logged only the
                 # stem, so a report could never say WHERE the stim came from.
                 # That asymmetry is why a browsed set was indistinguishable

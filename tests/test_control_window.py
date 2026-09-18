@@ -709,11 +709,19 @@ def _of_kind(events, kind):
     return [e for e in events if e["kind"] == kind]
 
 
-class _FakeSet:
-    def __init__(self, stem="Browsed", channels=None, main=None):
-        self.base_stem = stem
-        self.channels = channels or {}
-        self.main_path = main
+def _FakeSet(stem="Browsed", channels=None, main=None, station=""):
+    """A real `FunscriptSet`, not a stub.
+
+    It was a hand-rolled stand-in until the set grew a `station` — half of
+    its identity, and the reason a bundle's nine stations stopped overwriting
+    each other (`project_forgeplayer_station_collapse`). A stub that omits
+    part of the contract lets the code under test drift away from it, so this
+    builds the real dataclass; it needs nothing Qt.
+    """
+    return FunscriptSet(
+        base_stem=stem, channels=dict(channels or {}), main_path=main,
+        station=station,
+    )
 
 
 def test_unresolvable_pick_is_logged_not_swallowed(control_window, debug_events):

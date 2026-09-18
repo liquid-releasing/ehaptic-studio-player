@@ -63,11 +63,11 @@ _ACCENT = "#ff6b30"
 _TEXT_MUTED = "#9ba3c4"
 
 
-# Funscript sets whose base stem ends with one of these are per-toy renders
-# (a FunscriptForge "station" output for a specific physical device), not the
-# e-stim/haptic-audio set ForgePlayer actually plays. We hide them from the
-# picker for now — ForgePlayer drives audio-based stim, not these toys. ("yet":
-# routing to them is a later phase.)
+# Per-toy renders whose device word is baked into the STEM rather than a
+# station folder — what a pre-station FunscriptForge export looked like
+# (`Scene.handy.funscript`). A bundle names its station in the folder instead,
+# and `FunscriptSet.is_stim_playable` answers for those by the station's KIND
+# (`feedback_branch_on_capability_not_id`).
 _DEVICE_TARGET_SUFFIXES = frozenset({
     "handy", "lovense", "ossm", "osr2", "sr6", "vacuglide",
     "keon", "launch", "kiiroo", "max", "edge",
@@ -75,8 +75,14 @@ _DEVICE_TARGET_SUFFIXES = frozenset({
 
 
 def _is_device_target(fset: FunscriptSet) -> bool:
-    """True when this set is a per-toy render (…stem.handy / .lovense / …),
-    not the e-stim set."""
+    """True when this set is a per-toy render, not something the stim synth
+    can play — so the picker doesn't offer a Handy stroke file as a stim
+    source. Checks the set's station first (a bundle says which device it
+    rendered for) and falls back to the stem suffix for a pre-station export."""
+    if not fset.is_stim_playable:
+        return True
+    if fset.station:
+        return False
     tail = fset.base_stem.rsplit(".", 1)
     return len(tail) == 2 and tail[1].lower() in _DEVICE_TARGET_SUFFIXES
 
@@ -291,7 +297,13 @@ class SelectPicker(QDialog):
             _row("Stim", f"{Path(a.path).name}")
         elif fs is not None:
             chans = len(fs.channels) + (1 if fs.main_path else 0)
-            _row("Stim", f"{fs.base_stem}  ({chans} funscript channels)")
+            _row(
+                "Stim",
+                f"{fs.display_label}  ({chans} funscript channels)",
+                # A station FunscriptForge marks unverified is not a neutral
+                # default — say so where the user is looking at what will play.
+                warn=fs.is_experimental_station,
+            )
         else:
             _row(
                 "Stim",
@@ -308,19 +320,35 @@ class SelectPicker(QDialog):
     # ── Radio group builders ──
 
     def _build_funscript_group(self, sets: list[FunscriptSet]) -> QWidget:
-        """Funscript edit-variants (Magik-style). *sets* is the already-filtered
-        list of e-stim sets to offer (per-toy renders excluded by the caller)."""
-        box = _group_box("Funscript set")
+        """Which channel set drives the stim — an edit-variant (Magik-style)
+        or, for a `.forge` bundle, which DEVICE STATION it was rendered for.
+
+        The station case is why this group has to be asked rather than
+        guessed. A current bundle carries the same channel names three times:
+        `estim3p` clamped for restim (rateLimit 0.55) and `focstim` /
+        `focstim4p` clamped for FOC-Stim hardware at 0.65, which
+        FunscriptForge marks experimental with its limits unverified. Only the
+        user knows which rig is plugged in, and the difference is felt rather
+        than seen, so each option names its station and flags the experimental
+        ones (`project_forgeplayer_station_collapse`).
+
+        *sets* is the already-filtered list to offer (per-toy renders excluded
+        by the caller), in `station_sort_key` order — verified before
+        experimental.
+        """
+        box = _group_box("Stim channel set")
         layout = box.layout()
 
         self._funscript_group = QButtonGroup(self)
-        preselect_stem = (
-            self._preselect.funscript_set.base_stem
+        # Preselect on the set KEY (stem + station). The stem alone matched
+        # three different stations and re-checked whichever came first.
+        preselect_key = (
+            self._preselect.funscript_set.key
             if self._preselect and self._preselect.funscript_set
             else None
         )
         for i, fset in enumerate(sets):
-            label = fset.base_stem
+            label = fset.display_label
             detail_bits: list[str] = []
             if fset.channels:
                 detail_bits.append(f"{len(fset.channels)} channels")
@@ -333,8 +361,16 @@ class SelectPicker(QDialog):
 
             rb = QRadioButton(label)
             rb.setMinimumHeight(28)
-            if preselect_stem is not None:
-                rb.setChecked(fset.base_stem == preselect_stem)
+            if fset.is_experimental_station:
+                rb.setToolTip(
+                    "FunscriptForge marks this station experimental — its "
+                    "device limits are unverified, and it clamps hotter than "
+                    "the E-Stim (3-phase) set restim consumes. Pick it only "
+                    "if this is the hardware you own."
+                )
+                rb.setStyleSheet("color: #eab308;")
+            if preselect_key is not None:
+                rb.setChecked(fset.key == preselect_key)
             elif i == 0:
                 rb.setChecked(True)
             self._funscript_group.addButton(rb, i)

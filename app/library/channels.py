@@ -357,3 +357,165 @@ GENERATION_BADGES: dict[DeviceGeneration, str] = {
     DeviceGeneration.FOC_STIM:   "foc•",
     DeviceGeneration.MULTI_AXIS: "mx•",
 }
+
+
+# ── Stations (which device a bundle's channel set was rendered FOR) ───────────
+#
+# A `.forge` bundle is station-organized: `stations/<id>/<stem>.<channel>.funscript`
+# (the loose `<stem>.output/` tree uses the friendly folder names instead).
+#
+# This dimension used to be ignorable, because a channel name identified a file.
+# It stopped doing so when FOC-Stim shipped: `estim3p`, `focstim` and `focstim4p`
+# ALL write `alpha`, `beta`, `volume`, `frequency`, `pulse_frequency`,
+# `pulse_rise_time` and the `-prostate` set — same names, different content, one
+# clamped for restim and the others for FOC-Stim hardware. Read the channel from
+# the filename alone and the last folder walked wins, silently. So a funscript is
+# identified by (station, channel), and a set belongs to ONE station.
+#
+# Mirrors `forge/polish.py::STATIONS` in FunscriptForge (the authority) and
+# `forgeassembler_core/channels.py::STATION_FOLDER`.
+
+
+class StationKind(str, Enum):
+    """What kind of hardware a station renders for — the thing to branch on,
+    never the station id (`feedback_branch_on_capability_not_id`)."""
+
+    ESTIM = "estim"
+    """Electro-stim channel sets ForgePlayer synthesises to audio. This is the
+    player's core path: alpha/beta position + volume/frequency/pulse params."""
+
+    MULTI_AXIS = "multi_axis"
+    """TCode multi-axis (pitch/roll/twist/surge/sway) for OSR2/SR6-class
+    hardware. ForgePlayer doesn't drive it; its L0 track duplicates the
+    bundle's top-level `motion.funscript`."""
+
+    STROKER = "stroker"
+    """One clamped L0 stroke file for a specific toy (Handy, OSSM, Lovense,
+    Vacuglide). Not an e-stim set — nothing for the synth to play."""
+
+    SHAKER = "shaker"
+    """Tactile transducer envelope (Bass Shaker). Not yet routed."""
+
+
+@dataclass(frozen=True)
+class StationInfo:
+    id: str
+    label: str
+    sublabel: str = ""
+    kind: StationKind = StationKind.STROKER
+    experimental: bool = False
+    """True when FunscriptForge marks the station's device limits UNVERIFIED
+    (`forge/polish.py`: focstim/focstim4p carry a hotter rateLimit of 0.65 vs
+    estim3p's 0.55). Surfaced in every picker label — a station whose clamping
+    is unproven must never drive a rig without the user having seen that."""
+
+    @property
+    def display(self) -> str:
+        """`'FOC-Stim · 4-phase (experimental)'` — what a picker shows."""
+        out = f"{self.label} · {self.sublabel}" if self.sublabel else self.label
+        return f"{out} (experimental)" if self.experimental else out
+
+
+# Declaration order is DEFAULT-PICK order within a kind: verified before
+# experimental, so a bundle carrying all three e-stim stations defaults to the
+# one restim actually consumes.
+STATIONS: dict[str, StationInfo] = {
+    s.id: s for s in (
+        StationInfo("estim3p", "E-Stim", "3-phase", StationKind.ESTIM),
+        StationInfo("focstim", "FOC-Stim", "direct current control",
+                    StationKind.ESTIM, experimental=True),
+        StationInfo("focstim4p", "FOC-Stim", "4-phase",
+                    StationKind.ESTIM, experimental=True),
+        StationInfo("tcode", "OSR2 / SR6", "TCode multi-axis", StationKind.MULTI_AXIS),
+        StationInfo("osr2", "OSR2", "TCode multi-axis", StationKind.MULTI_AXIS),
+        StationInfo("sr6", "SR6", "TCode multi-axis", StationKind.MULTI_AXIS),
+        StationInfo("handy", "The Handy", "1-axis stroker", StationKind.STROKER),
+        StationInfo("ossm", "OSSM", "1-axis stepper machine", StationKind.STROKER),
+        StationInfo("lovense", "Lovense", "Bluetooth 1-axis", StationKind.STROKER),
+        StationInfo("vacuglide", "Vacuglide 2", "Autoblow cloud", StationKind.STROKER),
+        StationInfo("shaker", "Bass Shaker", "tactile transducer",
+                    StationKind.SHAKER, experimental=True),
+    )
+}
+
+_STATION_ORDER: dict[str, int] = {sid: i for i, sid in enumerate(STATIONS)}
+
+# Folder name (lowercased) → station id. Covers BOTH layouts: the `.forge`
+# zip's lowercase slugs and the loose `<stem>.output/` tree's friendly device
+# folders (`cli.py::_STATION_FOLDER` in FunscriptForge).
+_FOLDER_TO_STATION: dict[str, str] = {sid: sid for sid in STATIONS}
+_FOLDER_TO_STATION.update({
+    "e-stim": "estim3p",
+    "estim": "estim3p",
+    "foc-stim": "focstim",
+    "foc-stim 4-phase": "focstim4p",
+    "multifunplayer": "tcode",
+    "the handy": "handy",
+    "bass shaker": "shaker",
+    "vacuglide 2": "vacuglide",
+})
+
+# Rank by KIND for default-pick order: the e-stim sets ForgePlayer actually
+# synthesises come first, then multi-axis, then a station-less (plain
+# `motion.funscript`) set, then the per-toy renders it can't drive at all.
+_KIND_RANK: dict[StationKind, int] = {
+    StationKind.ESTIM: 0,
+    StationKind.MULTI_AXIS: 1,
+    StationKind.STROKER: 3,
+    StationKind.SHAKER: 4,
+}
+_NO_STATION_RANK = 2
+
+
+def station_from_folder(folder_name: str) -> str:
+    """Station id for a bundle subfolder name, or `''` when it names no known
+    station. Accepts either layout's spelling (`focstim4p`, `FOC-Stim 4-phase`)."""
+    return _FOLDER_TO_STATION.get(folder_name.strip().lower(), "")
+
+
+def station_info(station: str) -> StationInfo | None:
+    return STATIONS.get(station)
+
+
+def station_display(station: str) -> str:
+    """Human label for a station id — the id itself if it's unknown (a future
+    FunscriptForge station must still be nameable), `''` for no station."""
+    info = STATIONS.get(station)
+    if info is not None:
+        return info.display
+    return station
+
+
+def station_kind(station: str) -> StationKind | None:
+    info = STATIONS.get(station)
+    return info.kind if info is not None else None
+
+
+def is_estim_station(station: str) -> bool:
+    """True for a station whose channel set the stim synth can play.
+
+    A station this build has never heard of counts as playable: it is far more
+    likely to be a new e-stim station than a new toy, and hiding it would
+    repeat the silent-discard bug in a new place."""
+    info = STATIONS.get(station)
+    if info is None:
+        return True
+    return info.kind is StationKind.ESTIM
+
+
+def station_sort_key(station: str) -> tuple:
+    """Default-pick order. Verified e-stim first, experimental e-stim next,
+    then multi-axis, a station-less set, and the per-toy renders last."""
+    if not station:
+        return (_NO_STATION_RANK, 0, 0, "")
+    info = STATIONS.get(station)
+    if info is None:
+        # Unknown station: treat as e-stim (see `is_estim_station`) but sort
+        # after every station this build knows.
+        return (_KIND_RANK[StationKind.ESTIM], 1, len(STATIONS), station)
+    return (
+        _KIND_RANK[info.kind],
+        1 if info.experimental else 0,
+        _STATION_ORDER[info.id],
+        info.id,
+    )

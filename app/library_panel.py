@@ -878,8 +878,7 @@ class LibraryPanel(QWidget):
         if dv is not None:
             target = dv.path
         elif entry.funscript_sets:
-            fs = entry.funscript_sets[0]
-            target = fs.main_path or next(iter(fs.channels.values()), None)
+            target = entry.funscript_sets[0].representative_path
         elif entry.audio_tracks:
             target = entry.audio_tracks[0].path
         try:

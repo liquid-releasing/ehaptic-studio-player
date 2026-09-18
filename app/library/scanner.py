@@ -36,7 +36,9 @@ from app.library.catalog import (
     VideoVariant,
 )
 
-from app.library.channels import classify_funscript_channel
+from app.library.channels import (
+    classify_funscript_channel, station_from_folder, station_sort_key,
+)
 
 
 # ── File-type extensions ──────────────────────────────────────────────────────
@@ -213,20 +215,35 @@ def group_funscript_sets(
     video happens to sit beside it is irrelevant to gathering that file's
     channel siblings. See `funscript_sets_in_folder`.
 
-    Sorting: the set whose base stem matches a video base stem wins, then
-    shorter stems, then alphabetical — so a plain "Magik" set sorts before
-    "Magik [E-Stim & Popper Edit]", making the scanner's default pick the
-    original rather than an edit. `video_base_stems` is optional precisely
-    because the browse path has no videos to match against.
+    A set is keyed by (base stem, STATION). The station comes from the folder
+    each file sits in — `E-Stim/`, `FOC-Stim 4-phase/`, `stations/focstim/` —
+    because a channel name no longer identifies a file: the three e-stim
+    stations all emit `alpha`, `beta`, `volume`, `frequency` and `pulse_*` with
+    different clamping. Keying on the stem alone let them overwrite each other
+    (`project_forgeplayer_station_collapse`). A plain scene folder names no
+    station, so it groups exactly as it always did.
+
+    This is also what lets **Browse** keep the station: a user who picks
+    `…/FOC-Stim/Scene.alpha.funscript` gets a set that knows which station it
+    came from, so the pin remembers it and the label can say so.
+
+    Sorting: the set whose base stem matches a video base stem wins, then the
+    station order (verified e-stim before experimental), then shorter stems,
+    then alphabetical — so a plain "Magik" set sorts before "Magik [E-Stim &
+    Popper Edit]", making the scanner's default pick the original rather than
+    an edit. `video_base_stems` is optional precisely because the browse path
+    has no videos to match against.
     """
     stems = {v.lower() for v in (video_base_stems or set())}
-    sets_by_stem: dict[str, FunscriptSet] = {}
+    sets_by_key: dict[tuple[str, str], FunscriptSet] = {}
     for path in funscript_files:
         info = classify_funscript_channel(path.name)
-        fset = sets_by_stem.get(info.base_stem)
+        station = station_from_folder(path.parent.name)
+        key = (station, info.base_stem)
+        fset = sets_by_key.get(key)
         if fset is None:
-            fset = FunscriptSet(base_stem=info.base_stem)
-            sets_by_stem[info.base_stem] = fset
+            fset = FunscriptSet(base_stem=info.base_stem, station=station)
+            sets_by_key[key] = fset
         if info.channel == "":
             fset.main_path = str(path)
         else:
@@ -235,11 +252,12 @@ def group_funscript_sets(
     def _set_sort_key(fset: FunscriptSet) -> tuple:
         return (
             0 if fset.base_stem.lower() in stems else 1,
+            station_sort_key(fset.station),
             len(fset.base_stem),
             fset.base_stem.lower(),
         )
 
-    return sorted(sets_by_stem.values(), key=_set_sort_key)
+    return sorted(sets_by_key.values(), key=_set_sort_key)
 
 
 def funscript_sets_in_folder(folder: str | os.PathLike) -> "list[FunscriptSet]":
@@ -761,14 +779,22 @@ def scan_scene_titles(
                 if len(vset) >= 2 and (aset <= vset or vset <= aset)]
         return hits[0] if len(hits) == 1 else None
 
-    # 3) Funscripts → sets by base stem.
-    sets_by_stem: dict[str, FunscriptSet] = {}
+    # 3) Funscripts → sets by (base stem, STATION). The station comes from the
+    #    containing folder, because a channel name does not identify a file:
+    #    the three e-stim stations all write `alpha`/`beta`/`volume`/`frequency`
+    #    /`pulse_*` with different clamping, so keying on the stem alone let
+    #    them overwrite each other (`project_forgeplayer_station_collapse`).
+    #    A companion scripts folder can hold a whole device tree, and this walk
+    #    rglobs into it — so the collapse could reach the recognizer too.
+    sets_by_stem: dict[tuple[str, str], FunscriptSet] = {}
     for path in funscript_files:
         info = classify_funscript_channel(path.name)
-        fset = sets_by_stem.get(info.base_stem)
+        station = station_from_folder(path.parent.name)
+        key = (station, info.base_stem)
+        fset = sets_by_stem.get(key)
         if fset is None:
-            fset = FunscriptSet(base_stem=info.base_stem)
-            sets_by_stem[info.base_stem] = fset
+            fset = FunscriptSet(base_stem=info.base_stem, station=station)
+            sets_by_stem[key] = fset
         if info.channel == "":
             if not fset.main_path:
                 fset.main_path = str(path)
@@ -840,7 +866,8 @@ def scan_scene_titles(
     # 5) Materialize entries.
     def _set_sort_key(fset: FunscriptSet, vk: str | None) -> tuple:
         stem = _work_key(fset.base_stem)
-        return (0 if stem == vk else 1, len(fset.base_stem), fset.base_stem.lower())
+        return (0 if stem == vk else 1, station_sort_key(fset.station),
+                len(fset.base_stem), fset.base_stem.lower())
 
     entries: list[SceneCatalogEntry] = []
     for key in order:
@@ -925,11 +952,14 @@ def _merge_scene_into(dst: SceneCatalogEntry, src: SceneCatalogEntry) -> None:
         if a.path not in have_a:
             dst.audio_tracks.append(a)
             have_a.add(a.path)
-    have_f = {f.base_stem for f in dst.funscript_sets}
+    # Dedupe on the set KEY, which carries the station as well as the stem:
+    # a bundle ships the same stem once per station, so the stem alone would
+    # keep the first and drop the rest (`project_forgeplayer_station_collapse`).
+    have_f = {f.key for f in dst.funscript_sets}
     for f in src.funscript_sets:
-        if f.base_stem not in have_f:
+        if f.key not in have_f:
             dst.funscript_sets.append(f)
-            have_f.add(f.base_stem)
+            have_f.add(f.key)
     if not dst.bundle_path and src.bundle_path:
         dst.bundle_path = src.bundle_path
     if not src.is_video_only:

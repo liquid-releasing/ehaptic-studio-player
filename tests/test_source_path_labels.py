@@ -23,6 +23,7 @@ from types import SimpleNamespace
 import pytest
 
 from app.control_window import ControlWindow
+from app.library.catalog import FunscriptSet
 
 
 # ── _elide_path ──────────────────────────────────────────────────────────────
@@ -88,7 +89,7 @@ def test_audio_wins_over_a_funscript_set():
     """Matches the dispatch order the combo itself reflects."""
     choices = SimpleNamespace(
         audio=SimpleNamespace(path=r"C:\x\stim.mp3"),
-        funscript_set=SimpleNamespace(main_path=r"C:\y\s.funscript", channels={}),
+        funscript_set=FunscriptSet(base_stem="s", main_path=r"C:\y\s.funscript"),
     )
     assert _win(choices)._current_stim_source_path() == r"C:\x\stim.mp3"
 
@@ -96,7 +97,7 @@ def test_audio_wins_over_a_funscript_set():
 def test_a_funscript_set_reports_its_main_track():
     choices = SimpleNamespace(
         audio=None,
-        funscript_set=SimpleNamespace(main_path=r"C:\y\s.funscript", channels={}),
+        funscript_set=FunscriptSet(base_stem="s", main_path=r"C:\y\s.funscript"),
     )
     assert _win(choices)._current_stim_source_path() == r"C:\y\s.funscript"
 
@@ -107,8 +108,8 @@ def test_a_set_with_no_main_track_falls_back_to_a_channel():
     useful — a set loaded from outside the scene folder."""
     choices = SimpleNamespace(
         audio=None,
-        funscript_set=SimpleNamespace(
-            main_path=None,
+        funscript_set=FunscriptSet(
+            base_stem="s",
             channels={"beta": r"C:\z\s.beta.funscript",
                       "alpha": r"C:\z\s.alpha.funscript"},
         ),
@@ -118,10 +119,29 @@ def test_a_set_with_no_main_track_falls_back_to_a_channel():
     assert got == r"C:\z\s.alpha.funscript"
 
 
+def test_a_station_set_reports_its_own_channel_not_the_shared_main():
+    """A bundle's nine stations all borrow the top-level `motion.funscript` as
+    their L0 track, so reporting the main would print ONE path for every
+    station and say nothing about which is driving the rig. The channel file
+    lives in the station's own folder, which is the part that identifies it
+    (`project_forgeplayer_station_collapse`)."""
+    choices = SimpleNamespace(
+        audio=None,
+        funscript_set=FunscriptSet(
+            base_stem="Scene",
+            station="focstim",
+            main_path=r"C:\b\motion.funscript",
+            channels={"alpha": r"C:\b\stations\focstim\Scene.alpha.funscript"},
+        ),
+    )
+    got = _win(choices)._current_stim_source_path()
+    assert got == r"C:\b\stations\focstim\Scene.alpha.funscript"
+
+
 def test_a_set_with_nothing_usable_reports_nothing():
     choices = SimpleNamespace(
         audio=None,
-        funscript_set=SimpleNamespace(main_path=None, channels={"alpha": ""}),
+        funscript_set=FunscriptSet(base_stem="s", channels={"alpha": ""}),
     )
     assert _win(choices)._current_stim_source_path() is None
 

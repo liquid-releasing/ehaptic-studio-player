@@ -38,7 +38,9 @@ import zipfile
 from pathlib import Path
 
 from app.library.catalog import SceneCatalogEntry, VideoVariant, FunscriptSet
-from app.library.channels import classify_funscript_channel
+from app.library.channels import (
+    classify_funscript_channel, station_from_folder, station_sort_key,
+)
 from app.library.scanner import VIDEO_EXTS
 
 # Where extracted zip bundles live between launches. Stem-keyed so re-opening
@@ -174,54 +176,104 @@ def _relink_chapters(bundle_dir: Path, video_path: str) -> None:
 
 
 def _collect_funscript_sets(bundle_dir: Path, stem: str) -> list[FunscriptSet]:
-    """Group the bundle's funscripts into channel SETS across EVERY layout
-    FunscriptForge emits — because the channel is read from the FILENAME
-    (``<stem>.<channel>.funscript``), not the folder:
+    """Group the bundle's funscripts into one channel SET PER STATION.
 
-      - a ``.forge`` zip's ``stations/<device>/*.funscript``
-      - a ``.output/`` folder's human device folders
-        (``E-Stim/``, ``MultiFunPlayer/``, ``Handy/`` …)
-      - a top-level ``motion.funscript`` (classified as the scene's main)
+    A funscript is identified by (station, channel) — never by channel alone.
+    The station is the subfolder the file sits in, in either layout
+    FunscriptForge emits:
 
-    Recursively scans, skipping any HIDDEN subfolder (``.pre_screech_backup``
+      - a `.forge` zip's `stations/<id>/*.funscript` (lowercase slugs)
+      - a loose `<stem>.output/`'s device folders (`E-Stim/`, `FOC-Stim/`,
+        `FOC-Stim 4-phase/`, `MultiFunPlayer/`, `Handy/` …)
+      - no subfolder at all — a top-level `motion.funscript` or a plain
+        pre-station export, which becomes the station-less set
+
+    **Reading the channel from the FILENAME and ignoring the folder was a
+    silent-data-loss bug.** It was correct until FOC-Stim shipped, because a
+    channel name identified a file; now `estim3p`, `focstim` and `focstim4p`
+    each write `alpha`, `beta`, `volume`, `frequency`, `pulse_frequency`,
+    `pulse_rise_time` and the `-prostate` set with different content and
+    different clamping. One set keyed on the stem meant they overwrote each
+    other: a real current bundle's 39 funscripts came back as 18 channels, and
+    the surviving `alpha`/`beta` were the EXPERIMENTAL station's — picked by
+    nothing but alphabetical order, with nothing on screen to say so
+    (`project_forgeplayer_station_collapse`). ForgeAssembler had the same bug
+    from the same cause and fixed it the same way (`7a43684`).
+
+    Recursively scans, skipping any HIDDEN subfolder (`.pre_screech_backup`
     and the like) so backups don't pollute the set. Files are referenced in
     place — never copied.
 
-    Returns the channel-bearing set(s) — the canonical e-stim / multi-axis set
-    — when any exist. Device-specific single-file renderings (handy / lovense /
-    ossm, whose device word isn't a recognized channel so they classify as bare
-    mains of their own stem) are dropped: forgeplayer's haptic path plays the
-    e-stim channels, not those. Falls back to the bare main(s) for a
-    motion-only scene so it still plays something.
+    The bundle's top-level `motion.funscript` is the L0 track every station was
+    rendered FROM, so it fills in as `main_path` for any station that shipped
+    no stroke file of its own — that is what keeps the radial 1D→2D fallback
+    working for a parameter-only station (e.g. focstim4p's e1..e4).
+
+    Returns the channel-bearing sets, ordered by `station_sort_key` so
+    `default_funscript_set` is the verified e-stim station rather than an
+    experimental one; the user picks among them in Setup or the select picker.
+    Per-toy renders (handy / lovense / ossm / vacuglide / shaker) are one bare
+    stroke file each, so they carry no channels and drop out here —
+    ForgePlayer's haptic path plays e-stim channels, not those. Falls back to
+    the bare main(s) for a motion-only scene so it still plays something.
     """
-    items: list[tuple[str, Path]] = []
+    scene_main: str | None = None
+    # (station, base_stem) -> set. The station is HALF the identity; dropping
+    # it is the bug this function exists to not have.
+    sets: dict[tuple[str, str], FunscriptSet] = {}
+
     for fp in sorted(bundle_dir.rglob("*.funscript")):
         rel_parents = fp.relative_to(bundle_dir).parts[:-1]
         if any(part.startswith(".") for part in rel_parents):
             continue  # skip funscripts under a hidden/backup folder
+
+        station = ""
+        for part in rel_parents:
+            found = station_from_folder(part)
+            if found:
+                station = found
+                break
+
         name = fp.name
         # `motion.funscript` is the canonical stroke track — classify it as the
         # scene's main so it joins the stem's set, not a stray "motion" set.
         if name == "motion.funscript":
             name = f"{stem}.funscript"
-        items.append((name, fp))
+        info = classify_funscript_channel(name)
 
-    sets_by_stem: dict[str, FunscriptSet] = {}
-    for classify_name, fp in items:
-        info = classify_funscript_channel(classify_name)
-        fset = sets_by_stem.get(info.base_stem)
+        # A station's own suffix-less render (`stations/handy/<stem>.handy.funscript`,
+        # `stations/tcode/<stem>.funscript`) classifies as a bare main. Its stem
+        # is an artifact of the device word in the filename — the station already
+        # says which device it is — so file it under the bundle's stem and let
+        # the station carry that meaning.
+        base_stem = info.base_stem
+        if station and info.channel == "":
+            base_stem = stem
+
+        if not station and info.channel == "" and scene_main is None:
+            scene_main = str(fp)  # first top-level main wins; don't clobber
+
+        key = (station, base_stem)
+        fset = sets.get(key)
         if fset is None:
-            fset = FunscriptSet(base_stem=info.base_stem)
-            sets_by_stem[info.base_stem] = fset
+            fset = FunscriptSet(base_stem=base_stem, station=station)
+            sets[key] = fset
         if info.channel == "":
             if not fset.main_path:  # first main wins; don't clobber
                 fset.main_path = str(fp)
         else:
             fset.channels[info.channel] = str(fp)
 
-    sets = list(sets_by_stem.values())
-    channeled = [s for s in sets if s.channels]
-    return channeled if channeled else sets
+    ordered = sorted(
+        sets.values(),
+        key=lambda f: (station_sort_key(f.station), len(f.base_stem), f.base_stem.lower()),
+    )
+    for fset in ordered:
+        if fset.station and not fset.main_path and scene_main:
+            fset.main_path = scene_main
+
+    channeled = [s for s in ordered if s.channels]
+    return channeled if channeled else ordered
 
 
 def load_bundle(path, *, cache_root=None) -> SceneCatalogEntry | None:

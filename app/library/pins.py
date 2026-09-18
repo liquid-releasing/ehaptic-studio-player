@@ -72,9 +72,14 @@ class Pin:
 
     Each pick is recorded twice, and both halves matter:
 
-    - ``*_filename`` / ``funscript_set_stem`` — the basename or base stem,
-      matched against the scene folder's own variants. This is what makes a
-      pin survive the folder being moved or re-scanned.
+    - ``*_filename`` / ``funscript_set_stem`` + ``funscript_set_station`` —
+      the basename, or the base stem AND the device station, matched against
+      the scene folder's own variants. This is what makes a pin survive the
+      folder being moved or re-scanned. The station is half the identity of a
+      bundle's set: a `.forge` ships `alpha`/`beta` once per station, so a pin
+      recording only the stem re-resolved to whichever station happened to be
+      first and could hand the user a different clamping than the one they
+      picked (`project_forgeplayer_station_collapse`).
     - ``*_path`` — the absolute path actually chosen. Required for anything
       picked with **Browse**, which can reach any directory on disk: a source
       outside the scene folder does not appear in ``entry``'s variants at all,
@@ -96,6 +101,7 @@ class Pin:
     video_filename: Optional[str] = None
     audio_filename: Optional[str] = None
     funscript_set_stem: Optional[str] = None
+    funscript_set_station: Optional[str] = None
     subtitle_filename: Optional[str] = None
     video_path: Optional[str] = None
     audio_path: Optional[str] = None
@@ -182,6 +188,7 @@ def save_pin(
         video_filename=(Path(video.path).name if video else None),
         audio_filename=(Path(audio.path).name if audio else None),
         funscript_set_stem=(funscript_set.base_stem if funscript_set else None),
+        funscript_set_station=(funscript_set.station or None) if funscript_set else None,
         subtitle_filename=(Path(subtitle.path).name if subtitle else None),
         video_path=(str(video.path) if video else None),
         audio_path=(str(audio.path) if audio else None),
@@ -197,22 +204,13 @@ def save_pin(
 
 
 def _representative_path(funscript_set: Optional[FunscriptSet]) -> Optional[str]:
-    """One concrete file that identifies a funscript set.
-
-    A set is several files — a main track plus channels — but they share a
-    folder, which is the part that lets the set be rebuilt later. Prefer the
-    main track; fall back to a channel, because a set browsed in from outside
-    the scene folder is often all channels and no main track (an e-stim export
-    is the normal case, not an edge case).
-    """
+    """One concrete file that identifies a funscript set — see
+    `FunscriptSet.representative_path` for why a station's set is identified by
+    a channel file rather than its main track."""
     if funscript_set is None:
         return None
-    if funscript_set.main_path:
-        return str(funscript_set.main_path)
-    for _channel, cpath in sorted(funscript_set.channels.items()):
-        if cpath:
-            return str(cpath)
-    return None
+    path = funscript_set.representative_path
+    return str(path) if path else None
 
 
 def _retire_legacy_sidecar(entry: SceneCatalogEntry) -> None:
@@ -315,9 +313,21 @@ def resolve_pin(entry: SceneCatalogEntry, pin: Pin) -> ResolvedPin:
             resolved.stale_fields.append("audio")
 
     if pin.funscript_set_stem:
+        # Match the stem AND the station. A pin written before stations were
+        # recorded has none, so it falls back to the stem alone — and because
+        # `entry.funscript_sets` is station-ordered (verified e-stim first),
+        # that upgrades an old pin to the right station rather than to whatever
+        # sorted first by name.
         resolved.funscript_set = _find(
-            entry.funscript_sets, lambda f: f.base_stem == pin.funscript_set_stem
+            entry.funscript_sets,
+            lambda f: f.base_stem == pin.funscript_set_stem
+            and (f.station or None) == pin.funscript_set_station,
         )
+        if resolved.funscript_set is None and pin.funscript_set_station is None:
+            resolved.funscript_set = _find(
+                entry.funscript_sets,
+                lambda f: f.base_stem == pin.funscript_set_stem,
+            )
         if resolved.funscript_set is None and pin.funscript_set_path:
             # Nothing in the scene folder matches, which is the normal case for
             # a set the user reached with Browse — it lives somewhere else

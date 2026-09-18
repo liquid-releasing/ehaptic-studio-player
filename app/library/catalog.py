@@ -93,11 +93,13 @@ class AudioVariant:
 
 @dataclass
 class FunscriptSet:
-    """One group of funscripts sharing the same base stem.
+    """One group of funscripts sharing the same base stem AND station.
 
     A scene folder commonly has ONE set. Folders with edit-variants (like
-    Magik's original vs `[E-Stim & Popper Edit]`) have two or more sets.
-    Each set maps channel name → funscript file path.
+    Magik's original vs `[E-Stim & Popper Edit]`) have two or more sets, and a
+    `.forge` bundle has one per station it was rendered for — a current
+    FunscriptForge export ships nine. Each set maps channel name → funscript
+    file path.
 
     The `main_path` is the base `.funscript` (no channel suffix) if present.
     The `channels` dict holds every other channel variant, keyed by channel
@@ -108,6 +110,79 @@ class FunscriptSet:
     channels: dict[str, str] = field(default_factory=dict)
     """Channel name → file path. Channel name is the suffix without the
     leading dot, e.g. 'alpha', 'beta', 'pulse_frequency', 'alpha-prostate'."""
+    station: str = ""
+    """Which device station rendered this set — `'estim3p'`, `'focstim'`,
+    `'tcode'`, … (see `app.library.channels.STATIONS`), or `''` for a loose
+    folder of funscripts that names no station.
+
+    A set belongs to ONE station because a channel NAME stopped identifying a
+    file: `estim3p`, `focstim` and `focstim4p` all emit `alpha`/`beta`/`volume`/
+    `frequency`/`pulse_*` with different clamping. Grouping on the stem alone
+    let them overwrite each other — a current bundle's 39 funscripts read as
+    18, and the experimental station won by alphabetical accident
+    (`project_forgeplayer_station_collapse`)."""
+
+    @property
+    def key(self) -> str:
+        """Stable identity for this set — what pickers and pins key on.
+
+        The stem alone is NOT identity: three e-stim stations share it. `':'`
+        is illegal in a Windows filename, so a key can never be mistaken for
+        one of the paths it groups."""
+        return f"{self.station}:{self.base_stem}" if self.station else self.base_stem
+
+    @property
+    def station_label(self) -> str:
+        """`'FOC-Stim · 4-phase (experimental)'`, or `''` when no station."""
+        from app.library.channels import station_display
+        return station_display(self.station) if self.station else ""
+
+    @property
+    def display_label(self) -> str:
+        """What a picker shows: the stem, qualified by the station when there
+        is one. The station is never hidden — which set is playing decides
+        which clamping reaches the user's rig."""
+        label = self.station_label
+        return f"{self.base_stem}  —  {label}" if label else self.base_stem
+
+    @property
+    def is_experimental_station(self) -> bool:
+        """True when FunscriptForge marks this station's device limits
+        unverified. Drives the picker's warning styling."""
+        from app.library.channels import station_info
+        info = station_info(self.station) if self.station else None
+        return bool(info and info.experimental)
+
+    @property
+    def is_stim_playable(self) -> bool:
+        """True when the stim synth can play this set: an e-stim station, or
+        a station-less set (a plain scanned folder, which is every loose
+        funscript ForgePlayer has ever played)."""
+        from app.library.channels import is_estim_station
+        return True if not self.station else is_estim_station(self.station)
+
+    @property
+    def representative_path(self) -> str | None:
+        """One concrete file that identifies this set — for reporting where
+        the stim came from, and for rebuilding the set from a pin.
+
+        A set is several files sharing a folder, and the FOLDER is the part
+        that identifies it. For a station's set that means a CHANNEL file:
+        `main_path` may be the bundle's shared top-level `motion.funscript`,
+        which every station's set borrows as its L0 track, so reporting it
+        would name the same file for all nine stations and tell the user
+        nothing about which one is playing. A station-less set has no channel
+        folder to point at, so its own main track is the better answer — and
+        an e-stim export browsed in from elsewhere is often all channels and
+        no main, which is why the fallback runs both ways.
+        """
+        chan = next(
+            (self.channels[c] for c in sorted(self.channels) if self.channels[c]),
+            None,
+        )
+        if self.station:
+            return chan or self.main_path
+        return self.main_path or chan
 
     @property
     def has_prostate(self) -> bool:
@@ -260,8 +335,12 @@ class SceneCatalogEntry:
 
     @property
     def needs_funscript_set_choice(self) -> bool:
-        """True when the scene has multiple distinct edit-variants of the
-        funscript (Magik-style) and the user must pick one."""
+        """True when the scene has multiple distinct funscript sets and the
+        user must pick one — either edit-variants (Magik-style) or, for a
+        `.forge` bundle, the same channels rendered for several device
+        stations. The station case is the one that must be ASKED rather than
+        guessed: the user's rig decides whether estim3p's or FOC-Stim's
+        clamping is the right one, and the difference is felt, not seen."""
         return len(self.funscript_sets) > 1
 
     @property

@@ -648,3 +648,84 @@ class TestBundleDetection:
         entry = scan_scene_folder(scene_dir)
         assert entry.bundle_path is None  # the exact-name .forge is flatten, not a bundle
         assert entry.funscript_sets  # its contents flattened in as a loose set
+
+
+# ── The station dimension ────────────────────────────────────────────────────
+
+class TestStationAwareGrouping:
+    """A funscript is identified by (station, channel), never by channel alone.
+
+    `estim3p`, `focstim` and `focstim4p` all write `alpha`, `beta`, `volume`,
+    `frequency` and the `pulse_*` set with different content and different
+    clamping, so grouping on the stem let them overwrite each other
+    (`project_forgeplayer_station_collapse`). The station comes from the folder
+    the file sits in, which is also what lets **Browse** keep it.
+    """
+
+    def test_a_plain_scene_folder_names_no_station(self, tmp_path):
+        """The overwhelmingly common case, and it must not change: a flat
+        folder of funscripts groups exactly as it always did."""
+        folder = tmp_path / "Scene"
+        _touch(folder, "Scene.mp4")
+        _touch(folder, "Scene.funscript")
+        for ch in ("alpha", "beta"):
+            _touch(folder, f"Scene.{ch}.funscript")
+
+        entry = scan_scene_folder(folder)
+        assert len(entry.funscript_sets) == 1
+        fset = entry.funscript_sets[0]
+        assert fset.station == ""
+        assert fset.key == "Scene"
+        assert sorted(fset.channels) == ["alpha", "beta"]
+
+    def test_browsing_into_a_device_folder_keeps_the_station(self, tmp_path):
+        """The Browse path scans the picked file's folder. That folder IS the
+        station, so the set it builds has to know which one \u2014 otherwise the
+        pick comes back unlabelled and indistinguishable from the verified
+        station's."""
+        from app.library.scanner import funscript_set_for_file
+
+        folder = tmp_path / "Scene.output" / "FOC-Stim"
+        for ch in ("alpha", "beta", "volume"):
+            _touch(folder, f"Scene.{ch}.funscript")
+
+        fset = funscript_set_for_file(folder / "Scene.alpha.funscript")
+        assert fset.station == "focstim"
+        assert fset.key == "focstim:Scene"
+        assert fset.is_experimental_station is True
+        assert sorted(fset.channels) == ["alpha", "beta", "volume"]
+
+    def test_sibling_device_folders_stay_separate(self, tmp_path):
+        """Two stations, same stem, same channel names. One set each."""
+        from app.library.scanner import group_funscript_sets
+
+        root = tmp_path / "Scene.output"
+        paths = []
+        for dev in ("E-Stim", "FOC-Stim"):
+            for ch in ("alpha", "beta"):
+                paths.append(_touch(root / dev, f"Scene.{ch}.funscript"))
+
+        sets = group_funscript_sets(paths)
+        assert [f.station for f in sets] == ["estim3p", "focstim"]
+        for f in sets:
+            assert sorted(f.channels) == ["alpha", "beta"]
+        # Verified first \u2014 this ordering IS the default pick.
+        assert sets[0].station == "estim3p"
+
+    def test_no_channel_file_is_lost_across_stations(self, tmp_path):
+        """The count is the test: the collapse showed up as a count long
+        before anyone could hear it."""
+        from app.library.scanner import group_funscript_sets
+
+        root = tmp_path / "Scene.output"
+        channels = ("alpha", "beta", "volume", "frequency", "pulse_frequency")
+        paths = [
+            _touch(root / dev, f"Scene.{ch}.funscript")
+            for dev in ("E-Stim", "FOC-Stim", "FOC-Stim 4-phase")
+            for ch in channels
+        ]
+
+        sets = group_funscript_sets(paths)
+        slots = [q for f in sets for q in f.channels.values()]
+        assert len(slots) == len(paths) == 15
+        assert set(slots) == {str(q) for q in paths}

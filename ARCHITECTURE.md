@@ -247,16 +247,65 @@ from a worker thread segfaults inside libmpv.
 
 Imports a FunscriptForge `.forge` ZIP (or its loose `<stem>.output/` folder)
 into a scene the scanner can hand to `ControlWindow`. A bundle is
-*device-organized* (`stations/estim3p/…`, `stations/tcode/…`,
+*station-organized* (`stations/estim3p/…`, `stations/tcode/…`,
 `audio/stim.mp3`, `manifest.ffmeta`); importing is a normalize step — extract
-the wanted members, lay the per-channel funscripts into a `.forge/`
-subfolder using the same `<stem>.<channel>.funscript` naming the scanner
-expects, relink the source video from the manifest if it wasn't bundled, and
-hand the folder to `scan_scene_folder`. Extraction is **selective**
-(`_is_wanted_member`): only `.funscript` files, `manifest.ffmeta`, and
-`chapters.json` are pulled from the ZIP — bundled media and pre-rendered stim
-audio (which can run into the GB range) are skipped, because unzipping all of
-it on the UI thread on every activation used to freeze the app.
+the wanted members, group the per-channel funscripts into one
+`FunscriptSet` **per station**, relink the source video from the manifest if
+it wasn't bundled, and hand the result to `ControlWindow`. Extraction is
+**selective** (`_is_wanted_member`): only `.funscript` files,
+`manifest.ffmeta`, and `chapters.json` are pulled from the ZIP — bundled
+media and pre-rendered stim audio (which can run into the GB range) are
+skipped, because unzipping all of it on the UI thread on every activation
+used to freeze the app.
+
+#### A funscript is identified by (station, channel)
+
+**Not by channel alone.** That was true, and safe, until FOC-Stim shipped:
+`estim3p`, `focstim` and `focstim4p` all write `alpha`, `beta`, `volume`,
+`frequency`, `pulse_frequency`, `pulse_rise_time` and the `-prostate` set —
+same names, different content, different clamping (estim3p limits
+rate-of-change at 0.55 for restim; both FOC-Stim stations run at 0.65 and
+FunscriptForge marks them *experimental, limits unverified*).
+
+Grouping on the stem and reading the channel from the filename therefore let
+the stations overwrite each other. Measured on a real current export: **39
+funscripts read as 18 channels**, and the surviving `alpha`/`beta` were
+`focstim`'s — so a bundle played an e-stim rig with the experimental
+station's clamping, chosen by nothing but alphabetical order, with nothing on
+screen to say so. ForgeAssembler had the identical bug from the identical
+cause (`7a43684`).
+
+The station vocabulary lives in `app/library/channels.py` (`STATIONS`,
+`StationKind`, `station_from_folder`, `station_sort_key`), mirroring
+`forge/polish.py::STATIONS` in FunscriptForge. It reads both layouts' folder
+spellings — the ZIP's lowercase slugs and the loose tree's device names
+(`E-Stim/`, `FOC-Stim 4-phase/`, `MultiFunPlayer/`) — and
+`group_funscript_sets` picks the station up from the containing folder too,
+so **Browse** keeps it when a user points at a file inside one.
+
+Consequences, all of which are load-bearing:
+
+- `FunscriptSet.station` plus `FunscriptSet.key` (`"<station>:<stem>"`) are
+  the set's identity. `:` is illegal in a Windows filename, so a key leaking
+  into a path fails loudly. Every place that used to compare `base_stem`
+  — the Setup combo, the picker's preselect, the pin, the scanner's merge —
+  compares `key`.
+- **The station is a choice, not a default.** Only the user knows which rig
+  is plugged in, so a multi-station bundle sets `needs_funscript_set_choice`
+  and the select picker asks, labelling each option with its station and
+  flagging the experimental ones. The pin records the station so the answer
+  sticks.
+- Ordering (`station_sort_key`) decides the default pick: verified e-stim,
+  then experimental e-stim, then multi-axis, then a station-less set, then
+  the per-toy renders. That is also what upgrades a pin written before
+  stations existed to the verified station rather than to whichever sorted
+  first by name.
+- The bundle's top-level `motion.funscript` is the L0 track every station was
+  rendered from, so it fills in as `main_path` for a station that shipped no
+  stroke file of its own — which is what keeps the radial 1D→2D fallback
+  working for a parameter-only station like `focstim4p`. Because that file is
+  shared, a station's set reports `representative_path` (a channel, inside
+  the station's folder) wherever the user is told where the stim came from.
 
 ### `chapters.py`
 

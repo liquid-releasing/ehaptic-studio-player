@@ -20,6 +20,8 @@ Pins had no test coverage at all before this file, which is how both shipped.
 from __future__ import annotations
 
 import json
+import shutil
+from pathlib import Path
 
 import pytest
 
@@ -297,3 +299,135 @@ def test_a_browsed_audio_track_outside_the_scene_folder_round_trips(tmp_path):
     assert not resolved.is_stale, resolved.stale_fields
     assert resolved.audio is not None
     assert resolved.audio.path == str(far)
+
+
+# ── A pin must remember WHICH STATION ────────────────────────────────────────
+#
+# A `.forge` bundle ships the same channel names once per device station:
+# `estim3p` clamped for restim at rateLimit 0.55, `focstim`/`focstim4p` clamped
+# hotter at 0.65 with their limits marked unverified. A pin that recorded only
+# the base stem matched all three and re-resolved to whichever came first, so
+# the remembered pick could come back as a different station's clamping
+# (`project_forgeplayer_station_collapse`).
+
+
+def _station_scene(tmp_path, stations=("estim3p", "focstim", "focstim4p")):
+    """A bundle-backed scene holding one channel set per station — all sharing
+    the stem, which is exactly why the stem cannot be the identity."""
+    folder = tmp_path / "Media" / "Scene"
+    folder.mkdir(parents=True)
+    entry = SceneCatalogEntry(folder_path=str(folder), name="Scene")
+    for sid in stations:
+        d = folder / "stations" / sid
+        d.mkdir(parents=True)
+        chans = {}
+        for ch in ("alpha", "beta"):
+            fp = d / f"Scene.{ch}.funscript"
+            fp.write_text("{}", encoding="utf-8")
+            chans[ch] = str(fp)
+        entry.funscript_sets.append(
+            FunscriptSet(base_stem="Scene", station=sid, channels=chans)
+        )
+    return entry
+
+
+def test_a_station_pick_comes_back_as_the_same_station(tmp_path):
+    """THE regression this guards. Pinning FOC-Stim and getting estim3p back
+    (or the reverse) changes what reaches the user's rig."""
+    entry = _station_scene(tmp_path)
+    picked = next(f for f in entry.funscript_sets if f.station == "focstim")
+
+    save_pin(entry, video=None, audio=None, funscript_set=picked, subtitle=None)
+    pin = load_pin(entry)
+    assert pin.funscript_set_station == "focstim"
+
+    resolved = resolve_pin(_station_scene(tmp_path / "rescan"), pin)
+    assert not resolved.is_stale, resolved.stale_fields
+    assert resolved.funscript_set.station == "focstim"
+
+
+def test_every_station_round_trips_to_itself(tmp_path):
+    """Not just one: three sets share the stem, so any of them must be
+    distinguishable from the other two."""
+    for sid in ("estim3p", "focstim", "focstim4p"):
+        entry = _station_scene(tmp_path / sid)
+        picked = next(f for f in entry.funscript_sets if f.station == sid)
+        save_pin(entry, video=None, audio=None, funscript_set=picked,
+                 subtitle=None)
+        resolved = resolve_pin(entry, load_pin(entry))
+        assert resolved.funscript_set.station == sid
+
+
+def test_a_pin_records_a_file_inside_the_station_folder(tmp_path):
+    """The recorded path is the pin's fallback when nothing in the scene
+    matches. It has to name a file in the STATION's folder \u2014 every station's
+    set borrows the bundle's shared top-level `motion.funscript` as its L0
+    track, so recording the main would record one path for all nine."""
+    entry = _station_scene(tmp_path)
+    picked = next(f for f in entry.funscript_sets if f.station == "focstim4p")
+    picked.main_path = str(Path(entry.folder_path) / "motion.funscript")
+
+    save_pin(entry, video=None, audio=None, funscript_set=picked, subtitle=None)
+    recorded = load_pin(entry).funscript_set_path
+
+    assert "focstim4p" in recorded
+    assert Path(recorded).name != "motion.funscript"
+
+
+def test_a_pin_written_before_stations_existed_still_resolves(tmp_path):
+    """An existing library's pins have no station recorded. They must keep
+    working \u2014 and because the sets are station-ordered, an old pin lands on
+    the VERIFIED station rather than on whichever sorted first by name."""
+    entry = _station_scene(tmp_path)
+    save_pin(entry, video=None, audio=None,
+             funscript_set=entry.funscript_sets[0], subtitle=None)
+
+    # Rewrite the pin as the old format: stem only, no station, and no usable
+    # recorded path (the pre-station pin recorded the main track).
+    path = pin_path_for(entry)
+    data = json.loads(path.read_text(encoding="utf-8"))
+    del data["funscript_set_station"]
+    data["funscript_set_path"] = None
+    path.write_text(json.dumps(data), encoding="utf-8")
+
+    resolved = resolve_pin(_station_scene(tmp_path / "rescan"), load_pin(entry))
+    assert not resolved.is_stale, resolved.stale_fields
+    assert resolved.funscript_set.station == "estim3p"
+
+
+def test_a_browsed_station_set_keeps_its_station(tmp_path):
+    """The path fallback rebuilds a set by scanning the recorded file's folder.
+    That folder IS the station, so the rebuilt set must still know which one \u2014
+    otherwise a pick that resolves through the fallback comes back unlabelled
+    and stops being distinguishable from the verified station."""
+    entry = _station_scene(tmp_path)
+    picked = next(f for f in entry.funscript_sets if f.station == "focstim")
+    save_pin(entry, video=None, audio=None, funscript_set=picked, subtitle=None)
+
+    # Nothing scanned this time \u2014 only the recorded path can answer.
+    bare = SceneCatalogEntry(folder_path=entry.folder_path, name="Scene")
+    resolved = resolve_pin(bare, load_pin(entry))
+
+    assert resolved.funscript_set is not None
+    assert resolved.funscript_set.station == "focstim"
+    assert resolved.funscript_set.is_experimental_station is True
+
+
+def test_a_pinned_station_that_is_gone_is_reported_stale(tmp_path):
+    """A bundle re-exported without FOC-Stim must send the user back to the
+    picker, not silently substitute another station's clamping."""
+    entry = _station_scene(tmp_path)
+    picked = next(f for f in entry.funscript_sets if f.station == "focstim")
+    save_pin(entry, video=None, audio=None, funscript_set=picked, subtitle=None)
+    pin = load_pin(entry)
+
+    # The station is really gone: its folder is removed, so neither the
+    # scanned sets nor the recorded path can supply it.
+    shutil.rmtree(Path(entry.folder_path) / "stations" / "focstim")
+    reduced = SceneCatalogEntry(folder_path=entry.folder_path, name="Scene")
+    reduced.funscript_sets.append(
+        next(f for f in entry.funscript_sets if f.station == "estim3p")
+    )
+
+    resolved = resolve_pin(reduced, pin)
+    assert "funscript_set" in resolved.stale_fields
