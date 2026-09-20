@@ -353,7 +353,21 @@ class ControlWindow(QMainWindow):
         self._tabs.addTab(self._library_panel, "Library")
         self._live_tab = self._build_live_tab()
         self._tabs.addTab(self._live_tab, "Live")
-        self._tabs.addTab(self._build_setup_tab(), "Setup")
+        # Stations sits BEFORE Setup: it is where output configuration is
+        # moving, one panel at a time, and Setup shrinks behind it until it is
+        # empty. Both are live during the migration, but no single control is
+        # ever on both — a setting with a widget on each tab is two sources of
+        # truth (`feedback_forgeplayer_reporting_must_match_actual`).
+        setup_tab = self._build_setup_tab()
+        # The E-Stim station takes these over, so they must exist before the
+        # Stations tab is built. They keep their original builders — and so
+        # every handler already wired to their controls — because this step
+        # moves the UI, not the data.
+        self._setup_synth_box = self._build_setup_synth_box()
+        self._setup_content_pref_box = self._build_setup_content_pref_box()
+        self._stations_tab = self._build_stations_tab()
+        self._tabs.addTab(self._stations_tab, "Stations (Experimental)")
+        self._tabs.addTab(setup_tab, "Setup")
         self._tabs.addTab(self._build_preferences_tab(), "Preferences")
         self._tabs.addTab(self._build_about_tab(), "About")
 
@@ -1270,6 +1284,70 @@ class ControlWindow(QMainWindow):
             return False
         return screen_idx in self._prefs.fill_screen_indices
 
+    # ── StationHost ───────────────────────────────────────────────────────
+    #
+    # What a station panel is allowed to assume about this window. Panels talk
+    # to it and to nothing else, which is what lets them be re-hosted later as
+    # one tab each without a panel edit (`app/stations/base.py`).
+
+    def _build_stations_tab(self) -> QWidget:
+        from app.stations.tab import StationsTab  # noqa: PLC0415
+        return StationsTab(self)
+
+    def station_prefs(self):
+        return self._prefs
+
+    def station_audio_combo(self, role: str):
+        """The role dropdown this window already built.
+
+        A panel re-parents it rather than building its own, so every handler
+        already wired to that object — `_apply_device_exclusions`, the
+        refresh-devices rebuild, the save-on-change — keeps working untouched.
+        Moving a control between tabs is then a pure UI change that cannot
+        alter routing. Move the UI before renaming the data.
+        """
+        return {
+            "scene":   getattr(self, "_setup_scene_combo", None),
+            "scene2":  getattr(self, "_setup_scene_secondary_combo", None),
+            "haptic1": getattr(self, "_setup_haptic1_combo", None),
+            "haptic2": getattr(self, "_setup_haptic2_combo", None),
+        }.get(role)
+
+    def station_take_box(self, key: str):
+        """Hand a whole settings group to the panel that now owns it."""
+        return {
+            "synth": getattr(self, "_setup_synth_box", None),
+            "content_preference": getattr(self, "_setup_content_pref_box", None),
+        }.get(key)
+
+    def station_audio_row(self, label, combo, help_text, *, is_haptic):
+        return self._labeled_row_with_test(
+            label, combo, help_text, is_haptic=is_haptic,
+        )
+
+    def station_scene_loaded(self) -> bool:
+        return getattr(self, "_current_entry", None) is not None
+
+    def station_scene_has(self, station_id: str) -> bool:
+        """Does the loaded scene carry anything for this destination?
+
+        This is the half of "can it play?" that is answerable even for a
+        station with no transport yet, and it is the half that tells the user
+        their forge output was not thrown away.
+        """
+        entry = getattr(self, "_current_entry", None)
+        if entry is None:
+            return False
+        if station_id == "video":
+            return bool(entry.videos)
+        sets = getattr(entry, "funscript_sets", None) or []
+        return any(f.station == station_id for f in sets)
+
+    def _refresh_stations_tab(self) -> None:
+        tab = getattr(self, "_stations_tab", None)
+        if tab is not None:
+            tab.refresh()
+
     def _build_setup_tab(self) -> QWidget:
         """Setup — the wiring tab. Two columns side-by-side: Audio device
         roles, Monitor roles. The user answers "what's plugged in where?"
@@ -1320,12 +1398,18 @@ class ControlWindow(QMainWindow):
         return container
 
     def _build_preferences_tab(self) -> QWidget:
-        """Preferences — the behavior-tuning tab. Synthesis algorithm,
-        haptic latency offset, content preference, and (future) haptic
-        feature toggles. Distinct mental model from Setup: Setup
-        answers "what's wired"; Preferences answers "how should it
-        behave." Users touch this tab rarely after initial config, so
-        it sits last in the tab order.
+        """Preferences — behaviour that belongs to the APP rather than to any
+        one output.
+
+        The synthesis algorithm, the haptic lead-time and the content
+        preference used to live here, and they have moved to the E-Stim
+        (3-phase) station: all three are properties of that transport, not of
+        ForgePlayer, and FunscriptForge already models latency as a
+        per-station knob. They were only ever app-wide because there was one
+        station to own them.
+
+        What remains is genuinely app-wide, and this tab is where the rest of
+        Setup's non-destination settings land as the migration proceeds.
         """
         container = QWidget()
         outer = QVBoxLayout(container)
@@ -1336,19 +1420,17 @@ class ControlWindow(QMainWindow):
         tf = title.font(); tf.setPointSize(18); tf.setBold(True); title.setFont(tf)
         outer.addWidget(title)
 
-        columns = QHBoxLayout()
-        columns.setSpacing(16)
-        # Two columns: Audio synthesis (algorithm + offset) on the left,
-        # Content preference on the right. Both have room to grow as
-        # haptic features arrive — algorithm column can host pulse-shape
-        # controls; content column can host per-port content overrides.
-        columns.addWidget(self._build_preferences_synth_page(), 1)
-        columns.addWidget(self._build_preferences_content_page(), 1)
-        # Stretch=1 plus no trailing addStretch lets the columns claim
-        # all leftover vertical space, so the synth and content-pref
-        # boxes grow into the room rather than huddling at the top of
-        # the tab on a tall window.
-        outer.addLayout(columns, 1)
+        moved = QLabel(
+            "Signal settings — waveform, lead time and whether a scene plays "
+            "its pre-rendered stim audio or synthesises from the funscript — "
+            "moved to <b>Stations → E-Stim · 3-phase</b>. They describe that "
+            "output, not the app."
+        )
+        moved.setWordWrap(True)
+        moved.setStyleSheet("color: #9ba3c4;")
+        outer.addWidget(moved)
+
+        outer.addStretch(1)
         return container
 
     def _build_about_tab(self) -> QWidget:
@@ -1444,49 +1526,6 @@ class ControlWindow(QMainWindow):
         scroll.setWidget(container)
         return scroll
 
-    def _build_preferences_synth_page(self) -> QWidget:
-        """Audio-synthesis column for the Preferences tab — algorithm
-        picker + latency offset. Box is at its natural height; trailing
-        stretch pushes it to the top so it doesn't grow into empty
-        space.
-        """
-        page = QWidget()
-        root = QVBoxLayout(page)
-        root.setContentsMargins(20, 16, 20, 16)
-        root.setSpacing(12)
-
-        subtitle = self._column_subtitle(
-            "How the haptic signal is synthesized. The default works for "
-            "most users — flip Pulse-based only if you have modern "
-            "stereostim hardware."
-        )
-        root.addWidget(subtitle)
-        root.addWidget(self._build_setup_synth_box())
-        root.addStretch(1)
-        return page
-
-    def _build_preferences_content_page(self) -> QWidget:
-        """Content Preference column. Natural height — no scroll
-        wrapper, no expanding box."""
-        page = QWidget()
-        root = QVBoxLayout(page)
-        root.setContentsMargins(20, 16, 20, 16)
-        root.setSpacing(12)
-
-        subtitle = self._column_subtitle(
-            "Picks which form a scene plays on Haptic 1 when both are "
-            "available. Sound = pre-rendered stim audio file (.wav / "
-            ".mp3); Funscript = live synthesis from the funscript. If "
-            "your pick isn't available, Haptic 1 falls back to the "
-            "other form (silent stim is worse than wrong-form). "
-            "Haptic 2 mirrors Haptic 1 when no alt-stim-specific "
-            "source exists."
-        )
-        root.addWidget(subtitle)
-        root.addWidget(self._build_setup_content_pref_box())
-        root.addStretch(1)
-        return page
-
     def _build_setup_audio_page(self) -> QWidget:
         """Audio-device-roles column: four role rows (Scene audio, Scene
         audio also, Haptic 1, Haptic 2) + a Refresh button. The Setup tab
@@ -1503,8 +1542,7 @@ class ControlWindow(QMainWindow):
         subtitle = self._column_subtitle(
             "Pick which physical audio device handles each role. Library "
             "clicks use these to route automatically — set this once. "
-            "Monitors and TVs on HDMI can take scene audio; the haptic "
-            "roles list e-stim-capable outputs only."
+            "Monitors and TVs on HDMI can take scene audio."
         )
         root.addWidget(subtitle)
 
@@ -1545,33 +1583,23 @@ class ControlWindow(QMainWindow):
         # via _on_setup_changed.
         self._apply_device_exclusions()
 
-        rl.addLayout(self._labeled_row_with_test(
-            "Scene audio", self._setup_scene_combo,
-            "Video's embedded sound — speakers, headphones, or a "
-            "monitor / TV over HDMI. Not sure a display has speakers? "
-            "Pick it and hit Test.",
-            is_haptic=False,
-        ))
-        rl.addLayout(self._labeled_row_with_test(
-            "Scene audio (also)", self._setup_scene_secondary_combo,
-            "Optional second port that gets the same video sound — "
-            "drive a stim device that accepts an audio input when there's "
-            "no funscript. Leave unset to disable.",
-            is_haptic=False,
-        ))
-        rl.addLayout(self._labeled_row_with_test(
-            "Haptic 1 (main stim)", self._setup_haptic1_combo,
-            "Primary estim output (USB dongle). Wired is strongly "
-            "recommended — Bluetooth re-encodes the waveform that IS the "
-            "stim signal, and its latency drifts.",
-            is_haptic=True,
-        ))
-        rl.addLayout(self._labeled_row_with_test(
-            "Haptic 2 (alt stim)", self._setup_haptic2_combo,
-            "Optional second stim output. Same device family as Haptic 1 "
-            "recommended for tight sync.",
-            is_haptic=True,
-        ))
+        scene_moved = QLabel(
+            "Scene audio moved to <b>Stations → Video</b>."
+        )
+        scene_moved.setWordWrap(True)
+        scene_moved.setStyleSheet("color: #6b7280; font-size: 11px;")
+        rl.addWidget(scene_moved)
+        # Haptic 1 and Haptic 2 are NOT here any more: they are the main and
+        # prostate outputs of the E-Stim (3-phase) station, and they live on
+        # its panel in the Stations tab. The combos are still built above,
+        # because every handler in this window is wired to those objects; only
+        # their place in the layout moved.
+        moved = QLabel(
+            "E-stim outputs moved to <b>Stations → E-Stim · 3-phase</b>."
+        )
+        moved.setWordWrap(True)
+        moved.setStyleSheet("color: #6b7280; font-size: 11px;")
+        rl.addWidget(moved)
 
         # Re-query Windows for the current audio device list and rebuild
         # the four dropdowns. Without this, devices plugged in AFTER app
@@ -3186,6 +3214,9 @@ class ControlWindow(QMainWindow):
         )
         self._setup_status.setText(f"Saved to {Preferences.path()}")
         QTimer.singleShot(3000, lambda: self._setup_status.setText(""))
+        # A station's readiness is computed from the device prefs, so it has
+        # to be recomputed whenever one changes.
+        self._refresh_stations_tab()
         # Live's Output panel reads from these prefs — refresh so the
         # port labels update without waiting for a tab switch.
         self._refresh_live_panels()
@@ -3708,6 +3739,8 @@ class ControlWindow(QMainWindow):
         # it stays on the user's current tab instead of yanking them to Live.
         if switch_to_live:
             self._tabs.setCurrentWidget(self._live_tab)
+        # Which stations this scene can actually feed changed with it.
+        self._refresh_stations_tab()
         DebugLog.record("library.activate.loaded", scene=entry.name)
 
     # _select_slot_monitor / _populate_monitor_combo / _apply_setup_roles_to_slots

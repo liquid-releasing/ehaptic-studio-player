@@ -416,6 +416,18 @@ class StationInfo:
     and exactly one of the nine is a transport this app can drive. The rest
     are readable, not yet playable; see `is_deliverable`."""
 
+    ember: str = "#9ba3c4"
+    """The station's accent colour, mirrored from FunscriptForge's
+    `polishDevices.js`. Carried here so a station looks like the SAME device
+    in both apps — a user who polished for FOC-Stim in the forge should
+    recognise it on sight in the player."""
+
+    glyph: str = "estim"
+    """Which shape represents this station: `estim`, `stroker-1ax`,
+    `stroker-multi`, `shaker`, `screen`. Four shapes cover all nine
+    FunscriptForge stations, which is the point — a glyph names the CLASS of
+    device, the label names the device."""
+
     experimental: bool = False
     """True when FunscriptForge marks the station's device limits UNVERIFIED
     (`forge/polish.py`: focstim/focstim4p carry a hotter rateLimit of 0.65 vs
@@ -448,20 +460,30 @@ class StationInfo:
 STATIONS: dict[str, StationInfo] = {
     s.id: s for s in (
         StationInfo("estim3p", "E-Stim", "3-phase", StationKind.ESTIM,
-                    audio_driven=True),
+                    audio_driven=True, ember="#c075ff", glyph="estim"),
         StationInfo("focstim", "FOC-Stim", "direct current control",
-                    StationKind.ESTIM, experimental=True),
+                    StationKind.ESTIM, ember="#8ad0ff", glyph="estim",
+                    experimental=True),
         StationInfo("focstim4p", "FOC-Stim", "4-phase",
-                    StationKind.ESTIM, experimental=True),
-        StationInfo("tcode", "OSR2 / SR6", "TCode multi-axis", StationKind.MULTI_AXIS),
-        StationInfo("osr2", "OSR2", "TCode multi-axis", StationKind.MULTI_AXIS),
-        StationInfo("sr6", "SR6", "TCode multi-axis", StationKind.MULTI_AXIS),
-        StationInfo("handy", "The Handy", "1-axis stroker", StationKind.STROKER),
-        StationInfo("ossm", "OSSM", "1-axis stepper machine", StationKind.STROKER),
-        StationInfo("lovense", "Lovense", "Bluetooth 1-axis", StationKind.STROKER),
-        StationInfo("vacuglide", "Vacuglide 2", "Autoblow cloud", StationKind.STROKER),
+                    StationKind.ESTIM, ember="#6fb8ff", glyph="estim",
+                    experimental=True),
+        StationInfo("tcode", "OSR2 / SR6", "TCode multi-axis",
+                    StationKind.MULTI_AXIS, ember="#ff8e3a", glyph="stroker-multi"),
+        StationInfo("osr2", "OSR2", "TCode multi-axis",
+                    StationKind.MULTI_AXIS, ember="#ff8e3a", glyph="stroker-multi"),
+        StationInfo("sr6", "SR6", "TCode multi-axis",
+                    StationKind.MULTI_AXIS, ember="#ff8e3a", glyph="stroker-multi"),
+        StationInfo("handy", "The Handy", "1-axis stroker",
+                    StationKind.STROKER, ember="#ff7a3a", glyph="stroker-1ax"),
+        StationInfo("ossm", "OSSM", "1-axis stepper machine",
+                    StationKind.STROKER, ember="#5ad17a", glyph="stroker-1ax"),
+        StationInfo("lovense", "Lovense", "Bluetooth 1-axis",
+                    StationKind.STROKER, ember="#ff5fa2", glyph="stroker-1ax"),
+        StationInfo("vacuglide", "Vacuglide 2", "Autoblow cloud",
+                    StationKind.STROKER, ember="#3fd0c9", glyph="stroker-1ax"),
         StationInfo("shaker", "Bass Shaker", "tactile transducer",
-                    StationKind.SHAKER, experimental=True),
+                    StationKind.SHAKER, ember="#8f7aff", glyph="shaker",
+                    experimental=True),
     )
 }
 
