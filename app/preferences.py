@@ -140,6 +140,27 @@ class Preferences:
     # Live; the v0.0.4 redesign moves it to Setup so Live stays read-only.
     # Empty list = no screens fill (today's default).
     fill_screen_indices: List[int] = field(default_factory=list)
+    # ── Monitor identity ────────────────────────────────────────────────
+    # The two index lists above are POSITIONS in Qt's screen list, and a
+    # position is not an identity: a display-driver restart, a sleep/wake or
+    # unplugging one monitor renumbers everything after it. That cost two
+    # reported bugs (2026-09-20) — video launching onto the wrong screen, and
+    # an ultrawide silently losing its Crop tick and opening full-screen
+    # letterboxed, because the index the tick was saved against had moved.
+    #
+    # These are the authoritative lists now. Each entry is an EDID-derived
+    # key from `app.screens.screen_key`; the index lists are kept in step on
+    # every save so an older build reading this file still finds what it
+    # expects, and so a rig whose monitors report no usable EDID at all has
+    # something to fall back to. `migrate_screen_keys` fills them in once,
+    # from whatever is attached the first time a keyless prefs file loads.
+    #
+    # Empty means "not migrated yet" — NOT "no monitors selected". The
+    # difference matters: an empty playback list already means "any screen",
+    # so the two states have to be told apart by the flag below.
+    playback_screen_keys: List[str] = field(default_factory=list)
+    fill_screen_keys: List[str] = field(default_factory=list)
+    screen_keys_migrated: bool = False
     # Windows only. ForgePlayer normally pins mpv's D3D11 context to an
     # NVIDIA adapter when it detects one, to dodge a confirmed, unfixed
     # access violation in AMD's D3D11 driver on teardown (mpv#14601). But
@@ -202,6 +223,63 @@ class Preferences:
             except (TypeError, ValueError):
                 clean.pop("haptic_offset_ms", None)
         return cls(**clean)
+
+    def migrate_screen_keys(self, screens) -> bool:
+        """Capture monitor identities for index lists saved before keys.
+
+        Runs once, against whatever is attached at that moment — which is the
+        only interpretation of an old index that can be made honestly. A
+        monitor the user configured but has since unplugged loses its tick;
+        guessing which physical screen an old index meant would be worse.
+
+        Returns True if anything changed (caller decides whether to save).
+        """
+        from app.screens import keys_for_indices  # noqa: PLC0415 — avoid Qt at import
+
+        if self.screen_keys_migrated:
+            return False
+        self.playback_screen_keys = keys_for_indices(
+            self.playback_screen_indices, screens)
+        self.fill_screen_keys = keys_for_indices(
+            self.fill_screen_indices, screens)
+        self.screen_keys_migrated = True
+        return True
+
+    def set_playback_screens(self, indices, screens) -> None:
+        """Record a Setup pick as both an identity and a position."""
+        from app.screens import keys_for_indices  # noqa: PLC0415
+
+        self.playback_screen_indices = list(indices)
+        self.playback_screen_keys = keys_for_indices(indices, screens)
+        self.screen_keys_migrated = True
+
+    def set_fill_screens(self, indices, screens) -> None:
+        """Record a Setup Crop pick as both an identity and a position."""
+        from app.screens import keys_for_indices  # noqa: PLC0415
+
+        self.fill_screen_indices = list(indices)
+        self.fill_screen_keys = keys_for_indices(indices, screens)
+        self.screen_keys_migrated = True
+
+    def resolve_playback_screens(self, screens) -> List[int]:
+        """Which positions in TODAY's screen list should play video."""
+        return self._resolve(
+            self.playback_screen_keys, self.playback_screen_indices, screens)
+
+    def resolve_fill_screens(self, screens) -> List[int]:
+        """Which positions in TODAY's screen list should crop-fill."""
+        return self._resolve(
+            self.fill_screen_keys, self.fill_screen_indices, screens)
+
+    @staticmethod
+    def _resolve(keys, indices, screens) -> List[int]:
+        from app.screens import indices_for_keys  # noqa: PLC0415
+
+        if keys:
+            return indices_for_keys(keys, screens)
+        # Not migrated (or every saved monitor reported no usable identity).
+        # Fall back to the stored positions, clamped to what is attached.
+        return [i for i in indices if 0 <= i < len(screens)]
 
     def save(self) -> None:
         """Write preferences to disk. Best-effort — a failure here should

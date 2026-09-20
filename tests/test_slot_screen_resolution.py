@@ -21,17 +21,25 @@ monitors, and runnable from any CI host.
 
 from __future__ import annotations
 
-import types
-
 from app.control_window import ControlWindow, _NUM_SLOTS, _SLOT_ROLES
 
 
 class _Stub:
-    """Carries only the two attributes _screen_index_for_slot reads."""
+    """Carries only what _screen_index_for_slot reads.
+
+    `playback` here is what the user's saved monitor IDENTITIES resolve to
+    against the attached screens — that resolution is app/screens.py's job and
+    is tested there. A stale index can still reach this method (the identity
+    list falls back to stored positions on a rig whose monitors report no
+    usable EDID), which is why the out-of-range cases below still matter.
+    """
 
     def __init__(self, n_screens: int, playback: list[int]):
-        self._prefs = types.SimpleNamespace(playback_screen_indices=list(playback))
+        self._playback = list(playback)
         self._screens = [f"screen{i}" for i in range(n_screens)]
+
+    def _playback_indices(self):
+        return list(self._playback)
 
 
 def _resolve(n_screens: int, playback: list[int], slot: int):

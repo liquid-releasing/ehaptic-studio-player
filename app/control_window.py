@@ -65,6 +65,7 @@ from app.preferences import (
     Preferences,
     default_playback_screen_indices,
 )
+from app.screens import describe as describe_screen, screen_key
 from app.audio_test import play_tone_on_device
 from app.stim_preview import play_test_clip as play_haptic_test_clip
 
@@ -216,7 +217,16 @@ class ControlWindow(QMainWindow):
         # output Windows reports, monitor/TV HDMI endpoints included — see
         # _rebuild_audio_device_lists for why, and for the one role that
         # still excludes them.
-        self._screens: list[QScreen] = self.screen().virtualSiblings()
+        # `QGuiApplication.screens()` — NOT `self.screen().virtualSiblings()`,
+        # which is what this used to be. Every other read of the screen list
+        # in this file re-fetches it from QGuiApplication, and Qt does not
+        # promise the two enumerate in the same order, so a rig where they
+        # differed had Setup's rows numbered one way and the launch code
+        # indexing another. `_refresh_screen_list` also captures each
+        # monitor's stable identity (app/screens.py).
+        self._screens: list[QScreen] = []
+        self._screen_keys: list[str] = []
+        self._refresh_screen_list()
         self._audio_devices: list[tuple[str, str]] = []
         self._haptic_audio_devices: list[tuple[str, str]] = []
         self._display_device_ids: set[str] = set()
@@ -243,6 +253,20 @@ class ControlWindow(QMainWindow):
                     [s.name() for s in self._screens],
                     primary.name() if primary is not None else "",
                 )
+            )
+
+        # One-time: reinterpret index-based monitor settings saved by an
+        # earlier build as monitor IDENTITIES, against whatever is attached
+        # right now. From here on Setup writes both and reads the identities.
+        # Saved immediately — a migration that has to re-run every launch
+        # would re-anchor to a different topology each time, which is the
+        # exact failure it exists to end.
+        if self._prefs.migrate_screen_keys(self._screens):
+            self._prefs.save()
+            DebugLog.record(
+                "screens.keys_migrated",
+                playback=self._prefs.playback_screen_keys,
+                fill=self._prefs.fill_screen_keys,
             )
 
         # Slot data — per-mpv-player media + stream state. The 4-slot
@@ -287,6 +311,10 @@ class ControlWindow(QMainWindow):
         self._has_played_since_launch: bool = False
 
         self._build_ui()
+
+        # Watch for monitors arriving, leaving and being reconfigured. After
+        # _build_ui, because the handler rebuilds Setup's per-monitor rows.
+        self._watch_screen_changes()
 
         # Apply the saved control-panel-screen preference BEFORE show()
         # lands the window. If we do this via a deferred singleShot, Qt
@@ -969,8 +997,7 @@ class ControlWindow(QMainWindow):
         # players appears to load (panels switch, debug log records
         # `library.activate`) but `funscript_set` never lands on the
         # stim slot — calibrate buttons stay disabled.
-        from PySide6.QtGui import QGuiApplication  # noqa: PLC0415
-        self._screens = list(QGuiApplication.screens())
+        self._refresh_screen_list()
 
         # Now-playing header first — names the scene / origin .forge.
         self._refresh_now_playing()
@@ -991,8 +1018,8 @@ class ControlWindow(QMainWindow):
 
         # Monitor list reads from Setup's playback_screen_indices. If
         # empty, fall back to "any monitor" wording.
-        playback = self._prefs.playback_screen_indices
-        fill = set(self._prefs.fill_screen_indices)
+        playback = self._playback_indices()
+        fill = set(self._fill_indices())
         if playback:
             lines: list[str] = []
             for screen_idx in playback:
@@ -1252,7 +1279,7 @@ class ControlWindow(QMainWindow):
         role = _SLOT_ROLES[slot_idx]
         if role == "stim":
             return None
-        playback = self._prefs.playback_screen_indices
+        playback = self._playback_indices()
         # Map slot index to position in the playback list. Slot 0 is
         # always the first checked screen; mirrors get subsequent
         # screens in checked order.
@@ -1270,7 +1297,7 @@ class ControlWindow(QMainWindow):
     def _fill_for_screen_index(self, screen_idx: int | None) -> bool:
         if screen_idx is None:
             return False
-        return screen_idx in self._prefs.fill_screen_indices
+        return screen_idx in self._fill_indices()
 
     def _build_setup_tab(self) -> QWidget:
         """Setup — the wiring tab. Two columns side-by-side: Audio device
@@ -2384,6 +2411,219 @@ class ControlWindow(QMainWindow):
         lbl.setMinimumWidth(0)
         return lbl
 
+    # ── Monitor identity ───────────────────────────────────────────────────
+    #
+    # Setup's two lists are stored as monitor IDENTITIES (EDID model+serial,
+    # see app/screens.py) and resolved to positions in today's screen list on
+    # every read. An index is not an identity: a display-driver restart, a
+    # sleep/wake or unplugging a monitor renumbers everything after it, and
+    # both bugs reported on 2026-09-20 were that renumbering — video launching
+    # onto the wrong screen, and an ultrawide opening full-screen letterboxed
+    # because its Crop tick was saved against an index that had since moved.
+
+    def _playback_indices(self) -> list[int]:
+        """Positions in the CURRENT screen list the user picked for video."""
+        return self._prefs.resolve_playback_screens(self._screens)
+
+    def _fill_indices(self) -> list[int]:
+        """Positions in the CURRENT screen list the user set to crop-fill."""
+        return self._prefs.resolve_fill_screens(self._screens)
+
+    def _refresh_screen_list(self) -> bool:
+        """Re-read the attached monitors. True if the set actually changed.
+
+        Also the dangling-reference guard `_on_launch` has always needed: Qt
+        deletes the C++ QScreen objects behind our Python references when the
+        topology changes, and the next `.geometry()` call raises libshiboken
+        "Internal C++ object already deleted" into a slot that then silently
+        aborts half-done.
+        """
+        from PySide6.QtGui import QGuiApplication  # noqa: PLC0415
+        from app.screens import screen_keys  # noqa: PLC0415
+
+        before = getattr(self, "_screen_keys", None)
+        self._screens = list(QGuiApplication.screens())
+        self._screen_keys = screen_keys(self._screens)
+        return before is not None and before != self._screen_keys
+
+    def _watch_screen_changes(self) -> None:
+        """React to monitors coming, going and being reconfigured.
+
+        Nothing watched for this before, so Setup's per-monitor rows were
+        built once at startup and then described a topology that could have
+        changed underneath them for the rest of the session.
+
+        `geometryChanged` matters as much as add/remove: a driver restart
+        often keeps the same screens but changes their resolution or virtual
+        position, which is what makes an ultrawide's Crop setting matter and
+        what makes a window placed by the old geometry land wrong.
+        """
+        from PySide6.QtGui import QGuiApplication  # noqa: PLC0415
+
+        app = QGuiApplication.instance()
+        if app is None:
+            return
+        app.screenAdded.connect(self._on_screens_changed)
+        app.screenRemoved.connect(self._on_screens_changed)
+        for s in self._screens:
+            try:
+                s.geometryChanged.connect(self._on_screen_geometry_changed)
+            except Exception:  # noqa: BLE001 — a screen that can't signal is not fatal
+                pass
+
+    def _on_screen_geometry_changed(self, *_args) -> None:
+        """A monitor changed resolution or moved in the virtual desktop."""
+        self._on_screens_changed()
+
+    def _on_screens_changed(self, *_args) -> None:
+        """The monitor set or layout changed — re-sync everything reading it.
+
+        Setup's rows are rebuilt from the new list (with the ticks restored by
+        IDENTITY, so a monitor that merely renumbered keeps its settings), the
+        Live panel's monitor readout re-renders, and any player already open
+        on a cropping screen has its crop re-applied — a driver restart that
+        renumbered the screens is exactly the case where an open player was
+        left letterboxed on an ultrawide.
+        """
+        if not self._refresh_screen_list():
+            return
+        DebugLog.record(
+            "screens.changed",
+            screens=[describe_screen(s) for s in self._screens],
+            playback=self._playback_indices(),
+            fill=self._fill_indices(),
+        )
+        # New QScreen objects may have arrived; watch those too.
+        for s in self._screens:
+            try:
+                s.geometryChanged.connect(self._on_screen_geometry_changed)
+            except Exception:  # noqa: BLE001
+                pass
+        if hasattr(self, "_setup_monitor_rows_layout"):
+            self._rebuild_monitor_rows()
+            self._repopulate_control_screen_combo()
+        self._reapply_fill_to_open_players()
+        self._refresh_live_panels()
+
+    def _reapply_fill_to_open_players(self) -> None:
+        """Put Crop back on every open player whose screen wants it.
+
+        This is the in-session half of the letterbox bug: after the monitors
+        renumber, a player that is already up keeps whatever panscan it was
+        constructed with. Re-asserting from the resolved lists fixes it
+        without a relaunch (and without a D3D11 context teardown, which is its
+        own confirmed driver crash — see `_on_launch`).
+        """
+        fill_now = set(self._fill_indices())
+        for i, w in enumerate(self._player_windows):
+            if w is None:
+                continue
+            screen_idx = self._screen_index_for_slot(i)
+            if screen_idx is None:
+                continue
+            wants_fill = screen_idx in fill_now
+            self._engine.set_fill(i, wants_fill, self._prefs.crop_align)
+            if wants_fill:
+                self._engine.set_crop_align(i, self._prefs.crop_align)
+
+    def _repopulate_control_screen_combo(self) -> None:
+        """Rebuild the control-panel screen list for the attached monitors."""
+        combo = self._setup_control_screen_combo
+        was_blocked = combo.blockSignals(True)
+        combo.clear()
+        combo.addItem("— auto —", -1)
+        for idx, s in enumerate(self._screens):
+            combo.addItem(
+                f"Screen {idx + 1}  —  {self._screen_res_str(s)}  ({s.name()})",
+                idx,
+            )
+        for i in range(combo.count()):
+            if combo.itemData(i) == self._prefs.control_panel_screen:
+                combo.setCurrentIndex(i)
+                break
+        combo.blockSignals(was_blocked)
+
+    def _rebuild_monitor_rows(self) -> None:
+        """(Re)build one Playback/Crop row per attached monitor.
+
+        Ticks are restored from the RESOLVED index lists, i.e. from the saved
+        identities mapped onto today's positions — so a monitor that only
+        moved in the enumeration keeps both its settings and, critically, does
+        not hand them to whichever screen inherited its old index.
+
+        Signals are blocked while the boxes are set: `setChecked` fires
+        `toggled`, and the handler writes the whole column back to prefs. A
+        rebuild that happened while one monitor was briefly missing would
+        otherwise save the user's configuration MINUS that monitor, turning a
+        transient driver restart into permanent data loss.
+        """
+        layout = self._setup_monitor_rows_layout
+        while layout.count():
+            item = layout.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.setParent(None)
+                w.deleteLater()
+            else:
+                sub = item.layout()
+                if sub is not None:
+                    while sub.count():
+                        sub_item = sub.takeAt(0)
+                        sw = sub_item.widget()
+                        if sw is not None:
+                            sw.setParent(None)
+                            sw.deleteLater()
+        self._setup_playback_checkboxes = []
+        self._setup_fill_checkboxes = []
+
+        playback = set(self._playback_indices())
+        fill = set(self._fill_indices())
+
+        if not self._screens:
+            empty = QLabel("No monitors detected.")
+            empty.setStyleSheet("color: #6b7280; font-size: 11px;")
+            layout.addWidget(empty)
+            return
+
+        for idx, s in enumerate(self._screens):
+            row_w = QWidget()
+            row = QHBoxLayout(row_w)
+            row.setContentsMargins(0, 0, 0, 0)
+            row.setSpacing(8)
+
+            cb = QCheckBox(
+                f"Screen {idx + 1}  —  {self._screen_res_str(s)}  ({s.name()})"
+            )
+            cb.blockSignals(True)
+            cb.setChecked(idx in playback)
+            cb.blockSignals(False)
+            cb.setToolTip(
+                "Send video to this monitor.\n"
+                f"Remembered as: {describe_screen(s)}\n"
+                "Settings follow the monitor, not its position in this list — "
+                "a driver restart that renumbers your screens keeps them."
+            )
+            cb.toggled.connect(self._on_playback_screens_changed)
+            self._setup_playback_checkboxes.append(cb)
+            row.addWidget(cb, 1)
+
+            fill_cb = QCheckBox("Crop")
+            fill_cb.blockSignals(True)
+            fill_cb.setChecked(idx in fill)
+            fill_cb.blockSignals(False)
+            fill_cb.setToolTip(
+                "Crop video to fill this monitor's aspect (mpv panscan).\n"
+                "Useful for 16:9 content on a 32:9 ultrawide.\n"
+                "Off = letterbox / pillarbox to preserve the source aspect.\n"
+                "Different from Live's Fullscreen toggle, which controls "
+                "whether the player window takes over the whole monitor."
+            )
+            fill_cb.toggled.connect(self._on_fill_screens_changed)
+            self._setup_fill_checkboxes.append(fill_cb)
+            row.addWidget(fill_cb)
+
+            layout.addWidget(row_w)
+
     def _build_setup_monitors_page(self) -> QWidget:
         """Monitor-roles column. Natural height — no scroll wrapper.
         Per-screen rows scale linearly with detected screen count;
@@ -2419,20 +2659,10 @@ class ControlWindow(QMainWindow):
         self._setup_control_screen_combo.setSizePolicy(
             QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred
         )
-        self._setup_control_screen_combo.addItem("— auto —", -1)
-        for idx, s in enumerate(self._screens):
-            geo = s.geometry()
-            self._setup_control_screen_combo.addItem(
-                f"Screen {idx + 1}  —  {self._screen_res_str(s)}  ({s.name()})",
-                idx,
-            )
-        for i in range(self._setup_control_screen_combo.count()):
-            if self._setup_control_screen_combo.itemData(i) == self._prefs.control_panel_screen:
-                self._setup_control_screen_combo.setCurrentIndex(i)
-                break
         self._setup_control_screen_combo.currentIndexChanged.connect(
             self._on_control_screen_changed
         )
+        self._repopulate_control_screen_combo()
 
         ml.addLayout(self._labeled_row(
             "Control panel screen",
@@ -2457,35 +2687,21 @@ class ControlWindow(QMainWindow):
         pb_helper.setWordWrap(True)
         ml.addWidget(pb_helper)
 
+        # Per-screen rows live in their own container so they can be REBUILT
+        # when the monitor set changes. They used to be created once, at
+        # startup, from the screen list as it was then — so after a
+        # display-driver restart or a monitor being unplugged the rows on
+        # screen described a topology that no longer existed, and every tick
+        # in them pointed at a position that had moved. See
+        # `_on_screens_changed`.
+        self._setup_monitor_rows = QWidget()
+        self._setup_monitor_rows_layout = QVBoxLayout(self._setup_monitor_rows)
+        self._setup_monitor_rows_layout.setContentsMargins(0, 0, 0, 0)
+        self._setup_monitor_rows_layout.setSpacing(6)
         self._setup_playback_checkboxes: list[QCheckBox] = []
         self._setup_fill_checkboxes: list[QCheckBox] = []
-        for idx, s in enumerate(self._screens):
-            geo = s.geometry()
-            row = QHBoxLayout()
-            row.setSpacing(8)
-
-            cb = QCheckBox(
-                f"Screen {idx + 1}  —  {self._screen_res_str(s)}  ({s.name()})"
-            )
-            cb.setChecked(idx in self._prefs.playback_screen_indices)
-            cb.toggled.connect(self._on_playback_screens_changed)
-            self._setup_playback_checkboxes.append(cb)
-            row.addWidget(cb, 1)
-
-            fill_cb = QCheckBox("Crop")
-            fill_cb.setChecked(idx in self._prefs.fill_screen_indices)
-            fill_cb.setToolTip(
-                "Crop video to fill this monitor's aspect (mpv panscan).\n"
-                "Useful for 16:9 content on a 32:9 ultrawide.\n"
-                "Off = letterbox / pillarbox to preserve the source aspect.\n"
-                "Different from Live's Fullscreen toggle, which controls "
-                "whether the player window takes over the whole monitor."
-            )
-            fill_cb.toggled.connect(self._on_fill_screens_changed)
-            self._setup_fill_checkboxes.append(fill_cb)
-            row.addWidget(fill_cb)
-
-            ml.addLayout(row)
+        ml.addWidget(self._setup_monitor_rows)
+        self._rebuild_monitor_rows()
 
         # ── Crop position ──────────────────────────────────────────────────
         # Where to keep the frame when a screen crop-fills. One global choice
@@ -2672,7 +2888,7 @@ class ControlWindow(QMainWindow):
         indices = [
             i for i, cb in enumerate(self._setup_playback_checkboxes) if cb.isChecked()
         ]
-        self._prefs.playback_screen_indices = indices
+        self._prefs.set_playback_screens(indices, self._screens)
         self._prefs.save()
         DebugLog.record("setup.playback_screens", indices=indices)
         self._setup_status.setText(f"Saved to {Preferences.path()}")
@@ -2687,7 +2903,7 @@ class ControlWindow(QMainWindow):
         indices = [
             i for i, cb in enumerate(self._setup_fill_checkboxes) if cb.isChecked()
         ]
-        self._prefs.fill_screen_indices = indices
+        self._prefs.set_fill_screens(indices, self._screens)
         self._prefs.save()
         DebugLog.record("setup.fill_screens", indices=indices)
         self._setup_status.setText(f"Saved to {Preferences.path()}")
@@ -3515,7 +3731,7 @@ class ControlWindow(QMainWindow):
         # via mirror slots (Slot 3 = Video 2, Slot 4 = Video 3) in sync,
         # with each mirror muted (Slot 1 already carries the scene audio).
         # One-screen users and audio-only scenes keep the simpler layout.
-        playback_screens = self._prefs.playback_screen_indices
+        playback_screens = self._playback_indices()
         mirror_video = (
             choices.video is not None
             and len(playback_screens) >= 2
@@ -5424,13 +5640,14 @@ class ControlWindow(QMainWindow):
         # the exception is swallowed by Qt's slot dispatcher, and Launch
         # silently no-ops. Pulling fresh QScreen pointers each call
         # sidesteps the dangling-ref class entirely.
-        self._screens = list(QGuiApplication.screens())
+        self._refresh_screen_list()
         primary = QGuiApplication.primaryScreen()
         screens_snapshot = []
         for j, s in enumerate(self._screens):
             g = s.geometry()
             screens_snapshot.append({
                 "index": j,
+                "identity": describe_screen(s),
                 "name": s.name(),
                 "geometry": {
                     "x": g.x(), "y": g.y(),
@@ -5491,7 +5708,17 @@ class ControlWindow(QMainWindow):
             target_screen = self._screens[screen_idx]
             handle = pw.windowHandle()
             current_screen = handle.screen() if handle is not None else None
-            if current_screen is not target_screen:
+            # Compare the MONITOR, not the QScreen object. Qt hands out a
+            # fresh wrapper for a screen it has recreated (which is what a
+            # display-driver restart or a sleep/wake does), so an identity
+            # check reads "the monitor changed" when nothing moved — and, far
+            # worse for the reported bug, it reads "same monitor" whenever
+            # both sides happen to be None. A window with no native handle
+            # yet would then be reused in place while Setup says the video
+            # belongs somewhere else.
+            if current_screen is None:
+                continue  # no native window yet — rebuild rather than guess
+            if screen_key(current_screen) != screen_key(target_screen):
                 continue  # monitor assignment changed — needs a real rebuild
             if pw.isFullScreen() != fullscreen_wanted:
                 continue  # fullscreen state changed — needs a real rebuild
@@ -5516,7 +5743,7 @@ class ControlWindow(QMainWindow):
         # apply below) silently never happened. Reproduced 2026-08-20:
         # Launch worked fullscreen the first time, ignored fullscreen the
         # second time — exactly this failure.
-        self._screens = list(QGuiApplication.screens())
+        self._refresh_screen_list()
 
         # Per-slot pre-launch snapshot — diagnose "only one video
         # showed up" by surfacing exactly which slots had media at

@@ -126,6 +126,7 @@ hidden_imports = [
     "app.folder_scanner",
     "app.debug_log",
     "app.preferences",
+    "app.screens",
     "app.audio_test",
     "app.select_picker",
     "app.library_panel",
