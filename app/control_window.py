@@ -3035,11 +3035,26 @@ class ControlWindow(QMainWindow):
         ]
         self._prefs.set_playback_screens(indices, self._screens)
         self._prefs.save()
-        DebugLog.record("setup.playback_screens", indices=indices)
+        DebugLog.record(
+            "setup.playback_screens",
+            indices=indices, resolved=self._playback_indices(),
+        )
         self._setup_status.setText(f"Saved to {Preferences.path()}")
         QTimer.singleShot(3000, lambda: self._setup_status.setText(""))
         # Re-render Live's Video panel — its monitor list reads from prefs.
         self._refresh_live_panels()
+        # ...and re-apply the loaded scene, because WHICH SLOTS GET THE VIDEO
+        # is decided by the screen count. `_apply_scene_choices` only fills
+        # the mirror slots when 2+ playback screens are checked, and it runs
+        # at scene-activation time — so checking a second monitor after
+        # loading a scene left that monitor's slot with no media, the launch
+        # loop skipped it for having none, and no window ever appeared on it.
+        # Reported 2026-09-20: "I switched to selecting screen 2 and the
+        # window does not appear on launch on odyssey".
+        #
+        # Same shape as the audio role combos, which already call this so a
+        # device change re-routes now instead of on the next Library click.
+        self._reload_current_scene()
 
     def _on_fill_screens_changed(self) -> None:
         """Persist the per-screen Fill (crop-to-fit) toggles. The launch
