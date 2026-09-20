@@ -115,6 +115,12 @@ hidden_imports = [
     "PySide6.QtCore",
     "PySide6.QtGui",
     "PySide6.QtWidgets",
+    # Station transports. QtSerialPort is how a FOC-Stim box is reached and
+    # QtWebSockets is the restim route; neither is imported at module scope by
+    # anything PyInstaller traces from main.py, so without these a frozen
+    # build loses the Stations tab at runtime rather than at build time.
+    "PySide6.QtSerialPort",
+    "PySide6.QtWebSockets",
     # python-mpv
     "mpv",
     # Our own package (defensive — should be auto-picked up)
@@ -136,6 +142,19 @@ hidden_imports = [
     "app.library.channels",
     "app.library.scanner",
     "app.library.pins",
+    # Output destinations. This list is hand-maintained, so a new package is
+    # invisible to it until someone remembers — which is how FunscriptForge
+    # once shipped a build with no `yaml` module and a green CI: the smoke
+    # check never touched the missing part. Every station panel is reached
+    # only through `StationsTab._make_panel`, so none of them is traceable.
+    "app.stations",
+    "app.stations.base",
+    "app.stations.tab",
+    "app.stations.estim",
+    "app.stations.focstim",
+    "app.stations.video",
+    "app.stations.pending",
+    "app.stations.serialports",
 ]
 
 
