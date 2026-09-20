@@ -22,7 +22,7 @@ from PySide6.QtWidgets import (
 from PySide6.QtCore import (
     QEvent, QObject, QRunnable, Qt, QThreadPool, QTimer, QUrl, Signal, Slot,
 )
-from PySide6.QtGui import QDesktopServices, QScreen, QAction, QPixmap
+from PySide6.QtGui import QColor, QDesktopServices, QScreen, QAction, QPixmap
 
 from app.chapters import (
     Chapter,
@@ -3116,6 +3116,12 @@ class ControlWindow(QMainWindow):
             (name, desc) for name, desc in labelled
             if name not in self._display_device_ids
         ]
+        # Remember what each configured device is CALLED, so a role whose
+        # hardware is unplugged can still name it instead of showing a GUID.
+        # Guarded because __init__ builds the device lists BEFORE loading
+        # preferences — there is nothing to remember against yet.
+        if getattr(self, "_prefs", None) is not None:
+            self._prefs.remember_device_labels(dict(labelled))
 
     @staticmethod
     def _disambiguate_audio_descriptions(
@@ -3197,7 +3203,8 @@ class ControlWindow(QMainWindow):
             (self._setup_haptic2_combo, self._prefs.haptic2_audio_device,
              self._haptic_audio_devices),
         ):
-            self._populate_role_combo(combo, saved, devices)
+            self._populate_role_combo(
+                combo, saved, devices, self._prefs.label_for_device(saved))
         DebugLog.record(
             "setup.audio_devices_refreshed",
             count=len(self._audio_devices),
@@ -3375,12 +3382,14 @@ class ControlWindow(QMainWindow):
         self._populate_role_combo(
             combo, saved_value,
             self._audio_devices if devices is None else devices,
+            self._prefs.label_for_device(saved_value),
         )
         return combo
 
     @staticmethod
     def _populate_role_combo(
         combo: QComboBox, saved_value: str, devices: list[tuple[str, str]],
+        remembered_label: str = "",
     ) -> None:
         """Fill one role dropdown and select *saved_value*, never losing it.
 
@@ -3412,6 +3421,13 @@ class ControlWindow(QMainWindow):
         (`feedback_forgeplayer_reporting_must_match_actual`). A stale id is
         safe at launch — `StimAudioStream` refuses a device it cannot resolve
         rather than falling back to the default output.
+
+        `remembered_label` is what that device was CALLED the last time it was
+        plugged in. Showing the bare id instead was honest but useless: an mpv
+        WASAPI id is a raw endpoint GUID, so the row read
+        `wasapi/{f52993a9-e6ac-4db7-bc60-16c44b3505ca}  — not connected`,
+        which does not tell the user which dongle to plug back in. The id
+        stays on the tooltip, where it is still there for a bug report.
         """
         saved_value = canonical_device_name(
             saved_value, [{"name": name} for name, _ in devices],
@@ -3427,8 +3443,23 @@ class ControlWindow(QMainWindow):
                     combo.setCurrentIndex(idx)
                     return
             if saved_value:
-                combo.addItem(f"{saved_value}  — not connected", saved_value)
-                combo.setCurrentIndex(combo.count() - 1)
+                shown = remembered_label or saved_value
+                combo.addItem(f"{shown}  —  not connected", saved_value)
+                idx = combo.count() - 1
+                # Amber, not red: the setting is intact and the device is
+                # simply absent. Red would read as "this is broken", and the
+                # fix is to plug something in, not to change a setting.
+                combo.setItemData(
+                    idx, QColor("#e0a33a"), Qt.ItemDataRole.ForegroundRole)
+                combo.setItemData(
+                    idx,
+                    "This device isn't connected right now.\n"
+                    "Your choice is remembered — plug it back in and hit "
+                    "Refresh devices.\n"
+                    f"Saved as: {saved_value}",
+                    Qt.ItemDataRole.ToolTipRole,
+                )
+                combo.setCurrentIndex(idx)
         finally:
             combo.blockSignals(blocker)
 
@@ -3552,6 +3583,9 @@ class ControlWindow(QMainWindow):
         else:
             self._prefs.audio_algorithm = "continuous"
         self._prefs.haptic_offset_ms = int(round(self._setup_offset_spin.value() * 1000))
+        # Capture the label for a device the user just assigned, while it is
+        # still in front of us — this is the only moment we are sure of it.
+        self._prefs.remember_device_labels(dict(self._audio_devices))
         self._prefs.save()
         DebugLog.record(
             "setup.prefs_saved",

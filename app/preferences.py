@@ -223,6 +223,45 @@ class Preferences:
     # are the other useful answer but only for scenes that have them, which
     # is why they are not the default.
     arrow_key_seek: ArrowSeek = "10s"
+    # Last-seen human label for each device id a role is set to, e.g.
+    # "wasapi/{f52993a9-...}" -> "Speakers (Sound BlasterX G6)".
+    #
+    # A role keeps its device id when the hardware is absent — dropping it was
+    # a data-loss bug (see _populate_role_combo). But an mpv WASAPI id is a
+    # raw endpoint GUID, so the disconnected row read as
+    # `wasapi/{f52993a9-e6ac-4db7-bc60-16c44b3505ca} - not connected`, which
+    # tells the user nothing about WHICH dongle to plug back in. Remembering
+    # the label the device had while it was present is what makes that row
+    # answerable. Capped to the ids currently assigned to a role by
+    # `remember_device_labels` — this is a cache, never a source of truth.
+    audio_device_labels: dict = field(default_factory=dict)
+
+    def remember_device_labels(self, known: "dict[str, str]") -> None:
+        """Update the label cache from the devices visible right now.
+
+        `known` maps device id -> description. Ids that are not currently
+        assigned to any role are dropped, and an id that is assigned but is
+        NOT in `known` (the device is unplugged) keeps whatever label it had —
+        that is the whole point of the cache.
+        """
+        assigned = [
+            self.scene_audio_device,
+            self.scene_audio_secondary_device,
+            self.haptic1_audio_device,
+            self.haptic2_audio_device,
+        ]
+        kept: dict = {}
+        for device_id in assigned:
+            if not device_id:
+                continue
+            label = known.get(device_id) or self.audio_device_labels.get(device_id)
+            if label:
+                kept[device_id] = label
+        self.audio_device_labels = kept
+
+    def label_for_device(self, device_id: str) -> str:
+        """The remembered description, or "" if the device was never seen."""
+        return self.audio_device_labels.get(device_id, "")
 
     @classmethod
     def load(cls) -> "Preferences":
@@ -248,6 +287,16 @@ class Preferences:
             c[0] for c in ARROW_SEEK_CHOICES
         ):
             clean.pop("arrow_key_seek", None)
+        # The label cache is a cache — anything but a str->str mapping is
+        # dropped rather than trusted into the UI.
+        labels = clean.get("audio_device_labels")
+        if not isinstance(labels, dict):
+            clean.pop("audio_device_labels", None)
+        else:
+            clean["audio_device_labels"] = {
+                k: v for k, v in labels.items()
+                if isinstance(k, str) and isinstance(v, str)
+            }
         # Stale `haptic2_fallback` keys from pre-cascade prefs files are
         # silently dropped — the cascade is now policy, no user pick.
         clean.pop("haptic2_fallback", None)
