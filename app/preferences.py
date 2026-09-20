@@ -99,6 +99,15 @@ class Preferences:
     # if it equals scene_audio_device (would open the same exclusive
     # handle twice).
     scene_audio_secondary_device: str = ""
+    focstim_device_key: str = ""
+    """Which FOC-Stim box, as a STABLE key — `sn:<usb serial>` — never a
+    COM number. Windows renumbers those by enumeration order, so two
+    identical boxes can swap between sessions; an ESP32's USB serial is
+    derived from the MAC burned in at manufacture and does not.
+
+    Falls back to `loc:<port>` for a device that reports no serial, which
+    survives a reboot but not moving the cable — the panel says so."""
+
     haptic1_audio_device: str = ""
     haptic2_audio_device: str = ""
     # Synthesis algorithm — see AudioAlgorithm above. Defaults to pulse:

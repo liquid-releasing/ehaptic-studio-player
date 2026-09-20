@@ -26,6 +26,7 @@ from PySide6.QtWidgets import (
 
 from app.stations.base import StationHost, StationPanel, StationState
 from app.stations.estim import EstimStationPanel
+from app.stations.focstim import FocStimStationPanel
 from app.stations.pending import PendingStationPanel
 from app.stations.video import VideoStationPanel
 
@@ -39,6 +40,7 @@ STATION_ORDER: tuple[str, ...] = (
     "handy", "ossm", "lovense", "vacuglide",
     "shaker",
 )
+
 
 def planned_stations_selectable() -> bool:
     """Whether a station with no transport can be opened.
@@ -137,6 +139,8 @@ class StationsTab(QWidget):
             return VideoStationPanel(self._host)
         if station_id == "estim3p":
             return EstimStationPanel(self._host)
+        if station_id == "focstim":
+            return FocStimStationPanel(self._host)
         return PendingStationPanel(self._host, station_id)
 
     def _build_row(self) -> QWidget:
