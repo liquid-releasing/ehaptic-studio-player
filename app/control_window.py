@@ -7,6 +7,7 @@ import html
 import os
 import sys
 import time
+import weakref
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 
@@ -16,9 +17,10 @@ from PySide6.QtWidgets import (
     QGroupBox, QCheckBox, QSizePolicy, QLineEdit, QSpacerItem,
     QMenu, QToolBar, QFrame, QTabWidget, QMessageBox, QScrollArea,
     QRadioButton, QButtonGroup, QDoubleSpinBox,
+    QAbstractItemView, QAbstractSlider, QAbstractSpinBox, QApplication,
 )
 from PySide6.QtCore import (
-    QObject, QRunnable, Qt, QThreadPool, QTimer, QUrl, Signal, Slot,
+    QEvent, QObject, QRunnable, Qt, QThreadPool, QTimer, QUrl, Signal, Slot,
 )
 from PySide6.QtGui import QDesktopServices, QScreen, QAction, QPixmap
 
@@ -62,7 +64,9 @@ from app.mpv_envelope import TICK_MS, MpvVolumeEnvelope
 from app.version import __version__
 from app.widgets import ClickableSlider
 from app.preferences import (
+    ARROW_SEEK_CHOICES,
     Preferences,
+    arrow_seek_seconds,
     default_playback_screen_indices,
 )
 from app.screens import describe as describe_screen, screen_key
@@ -143,6 +147,67 @@ class _StimFolderScanJob(QRunnable):
         except Exception:
             fset = None
         self._signals.done.emit(self._path, fset)
+
+
+class _ArrowKeyFilter(QObject):
+    """Routes Left / Right to the control window's seek, from anywhere.
+
+    An application-level event filter rather than `keyPressEvent` on each
+    window, for two reasons. The player windows are separate top-level
+    windows, so a console-only handler would leave the arrows dead exactly
+    where a viewer is most likely to press them. And Qt's own arrow-key
+    handling on a focused button moves FOCUS, which swallows the key before
+    any window handler sees it — so after clicking Launch the arrows would
+    silently do nothing.
+
+    A QShortcut would be the obvious alternative and is the wrong one:
+    shortcuts are matched BEFORE the focused widget gets the key, so typing an
+    arrow in the library's search box would seek the video.
+
+    One filter per process, holding a WEAK reference to the control window.
+    An app-level filter is on the path of every event Qt delivers, so a second
+    one is a cost paid forever; and a strong reference here would keep a
+    window alive after it was closed, with the filter still feeding it keys.
+    """
+
+    _instance: "_ArrowKeyFilter | None" = None
+
+    # Widgets for which an arrow key already means something, and must keep
+    # meaning it: caret movement in text, value changes on a slider or spin
+    # box, and moving between cards in the library grid.
+    _CLAIMANTS = (
+        QLineEdit, QComboBox, QAbstractSlider, QAbstractSpinBox, QAbstractItemView,
+    )
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._window_ref = None
+
+    @classmethod
+    def attach(cls, window: "ControlWindow") -> "_ArrowKeyFilter | None":
+        app = QApplication.instance()
+        if app is None:
+            return None
+        if cls._instance is None:
+            cls._instance = cls()
+            app.installEventFilter(cls._instance)
+        cls._instance._window_ref = weakref.ref(window)
+        return cls._instance
+
+    def eventFilter(self, obj, event):  # noqa: N802 — Qt's spelling
+        if event.type() != QEvent.Type.KeyPress:
+            return False
+        key = event.key()
+        if key not in (Qt.Key.Key_Left, Qt.Key.Key_Right):
+            return False
+        window = self._window_ref() if self._window_ref is not None else None
+        if window is None:
+            return False
+        focused = QApplication.focusWidget()
+        if isinstance(focused, self._CLAIMANTS):
+            return False
+        window._arrow_seek(-1 if key == Qt.Key.Key_Left else 1)
+        return True
 
 
 class ControlWindow(QMainWindow):
@@ -315,6 +380,10 @@ class ControlWindow(QMainWindow):
         # Watch for monitors arriving, leaving and being reconfigured. After
         # _build_ui, because the handler rebuilds Setup's per-monitor rows.
         self._watch_screen_changes()
+
+        # Left / Right seek. Application-level, so the player windows get the
+        # arrows too — see _install_arrow_key_filter.
+        self._install_arrow_key_filter()
 
         # Apply the saved control-panel-screen preference BEFORE show()
         # lands the window. If we do this via a deferred singleShot, Qt
@@ -1348,6 +1417,81 @@ class ControlWindow(QMainWindow):
         outer.addWidget(self._setup_status)
         return container
 
+    # ── Arrow-key seeking ──────────────────────────────────────────────────
+
+    def _install_arrow_key_filter(self) -> None:
+        """Make Left / Right seek from anywhere in the app."""
+        _ArrowKeyFilter.attach(self)
+
+    def _arrow_seek(self, direction: int) -> None:
+        """One arrow press. `direction` is -1 for Left, +1 for Right.
+
+        Routed through the SAME handlers the on-screen buttons use — `_skip`
+        for a time jump, the chapter handlers for chapter nav — so the
+        keyboard cannot drift from the buttons, and so a chapter jump keeps
+        its debounce and its keyframe-target memory (without which the second
+        press re-targets the chapter the first one landed in).
+        """
+        step = arrow_seek_seconds(self._prefs.arrow_key_seek)
+        DebugLog.record(
+            "key.arrow",
+            direction="right" if direction > 0 else "left",
+            mode=self._prefs.arrow_key_seek,
+            has_chapters=bool(self._chapters),
+        )
+        if step is None:
+            if direction > 0:
+                self._on_next_chapter()
+            else:
+                self._on_prev_chapter()
+            return
+        self._skip(step * direction)
+
+    def _on_arrow_seek_changed(self, value: str) -> None:
+        self._prefs.arrow_key_seek = value  # type: ignore[assignment]
+        self._prefs.save()
+        DebugLog.record("prefs.arrow_key_seek", value=value)
+        self._setup_status.setText(f"Saved to {Preferences.path()}")
+        QTimer.singleShot(3000, lambda: self._setup_status.setText(""))
+
+    def _build_preferences_playback_box(self) -> QWidget:
+        """Playback-behaviour box — what the arrow keys do."""
+        box = QGroupBox("Keyboard")
+        bl = QVBoxLayout(box)
+        bl.setSpacing(8)
+
+        helper = QLabel(
+            "Left and Right arrow jump backwards and forwards. Works on Live "
+            "and on the player windows, and follows the same path as the skip "
+            "and chapter buttons — so a keypress and a click do the same "
+            "thing. Chapters need a chapters.json sidecar (or chapter marks "
+            "in the video); with neither, an arrow press does nothing."
+        )
+        helper.setStyleSheet("color: #6b7280; font-size: 11px;")
+        helper.setWordWrap(True)
+        bl.addWidget(helper)
+
+        self._arrow_seek_group = QButtonGroup(self)
+        row = QHBoxLayout()
+        row.setSpacing(14)
+        self._arrow_seek_radios: dict[str, QRadioButton] = {}
+        for value, label, _seconds in ARROW_SEEK_CHOICES:
+            rb = QRadioButton(label)
+            rb.setStyleSheet(_CHECKBOX_ON_DARK_STYLE)
+            self._arrow_seek_group.addButton(rb)
+            self._arrow_seek_radios[value] = rb
+            row.addWidget(rb)
+            rb.toggled.connect(
+                lambda checked, v=value:
+                self._on_arrow_seek_changed(v) if checked else None
+            )
+        row.addStretch(1)
+        self._arrow_seek_radios.get(
+            self._prefs.arrow_key_seek, self._arrow_seek_radios["10s"]
+        ).setChecked(True)
+        bl.addLayout(row)
+        return box
+
     def _build_preferences_tab(self) -> QWidget:
         """Preferences — the behavior-tuning tab. Synthesis algorithm,
         haptic latency offset, content preference, and (future) haptic
@@ -1513,6 +1657,7 @@ class ControlWindow(QMainWindow):
         )
         root.addWidget(subtitle)
         root.addWidget(self._build_setup_content_pref_box())
+        root.addWidget(self._build_preferences_playback_box())
         root.addStretch(1)
         return page
 

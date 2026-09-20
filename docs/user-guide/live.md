@@ -137,6 +137,24 @@ leave the others frozen against a dead mpv handle.
 | `F11` | Toggle fullscreen for that slot |
 | `Esc` | Leave fullscreen, or raise the console |
 
+| Key | Anywhere |
+|---|---|
+| `←` `→` | Jump back / forward |
+
+The arrows work on the console and on the player windows, and they take the
+same route as the skip and chapter buttons — so a keypress and a click do the
+same thing.
+
+**How far they jump** is yours to set, on the **Preferences** tab under
+*Keyboard*: **5 seconds**, **10 seconds** (the default), **30 seconds**, or
+**Chapters**. In Chapters mode the arrows are Prev / Next chapter, so they
+need a `chapters.json` sidecar or chapter marks in the video; with neither,
+an arrow press does nothing.
+
+Arrows keep their usual meaning where they already have one — moving the
+caret in a text box, moving between cards in the library, and nudging a
+slider you have focused.
+
 The overlay's **Loop** and **Console** buttons sit at the right end of the bar
 (click the video once to reveal it). Loop is also on the console's transport
 row.

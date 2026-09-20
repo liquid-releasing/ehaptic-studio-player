@@ -53,6 +53,30 @@ ContentPreference = Literal["sound", "funscript"]
 # _CROP_ALIGN_Y for the mpv video-align-y mapping.
 CropAlign = Literal["top", "center", "bottom"]
 
+# What the Left / Right arrow keys jump by. The three time steps mirror the
+# skip buttons already on Live, so the keyboard and the buttons never disagree
+# about what a "skip" is; "chapter" reuses the Prev/Next chapter path, debounce
+# and keyframe-target memory included, rather than seeking by hand.
+ArrowSeek = Literal["5s", "10s", "30s", "chapter"]
+
+# (value, button label, seconds). `None` seconds means "not a time jump" —
+# chapter nav goes through the chapter handlers instead. Ordered as the radio
+# row reads, shortest first.
+ARROW_SEEK_CHOICES: List[tuple] = [
+    ("5s", "5 seconds", 5.0),
+    ("10s", "10 seconds", 10.0),
+    ("30s", "30 seconds", 30.0),
+    ("chapter", "Chapters", None),
+]
+
+
+def arrow_seek_seconds(value: str) -> "float | None":
+    """Seconds one arrow press moves, or None for chapter navigation."""
+    for name, _label, seconds in ARROW_SEEK_CHOICES:
+        if name == value:
+            return seconds
+    return 10.0
+
 def default_playback_screen_indices(
     screen_names: List[str], primary_name: str,
 ) -> List[int]:
@@ -194,6 +218,11 @@ class Preferences:
     # affect a manual "Check for updates" click (About tab), which always
     # reports the live status regardless of this field.
     dismissed_update_tag: str = ""
+    # What Left / Right jump by. Default 10s: long enough to skip past
+    # something, short enough that overshooting is one press back. Chapters
+    # are the other useful answer but only for scenes that have them, which
+    # is why they are not the default.
+    arrow_key_seek: ArrowSeek = "10s"
 
     @classmethod
     def load(cls) -> "Preferences":
@@ -213,6 +242,12 @@ class Preferences:
         # Coerce crop_align enum. Default is "center".
         if clean.get("crop_align") not in ("top", "center", "bottom"):
             clean.pop("crop_align", None)
+        # Same for the arrow-key step. A hand-edited or stale value must fall
+        # back to the default rather than make every arrow press a no-op.
+        if clean.get("arrow_key_seek") not in (
+            c[0] for c in ARROW_SEEK_CHOICES
+        ):
+            clean.pop("arrow_key_seek", None)
         # Stale `haptic2_fallback` keys from pre-cascade prefs files are
         # silently dropped — the cascade is now policy, no user pick.
         clean.pop("haptic2_fallback", None)

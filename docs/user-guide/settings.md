@@ -45,6 +45,23 @@ next launch.
 
 ---
 
+## Keyboard
+
+What the **Left** and **Right** arrow keys jump by: **5 seconds**, **10
+seconds** (the default), **30 seconds**, or **Chapters**.
+
+The arrows work on Live and on the player windows, and they go through the
+same code the skip and chapter buttons do — a keypress and a click always do
+the same thing. In Chapters mode they are Prev / Next chapter, which needs a
+`chapters.json` sidecar or chapter marks in the video; with neither, an arrow
+press does nothing.
+
+Arrows keep their usual meaning where they already have one: moving the caret
+in a text box, moving between cards in the library, and nudging a slider you
+have focused.
+
+---
+
 ## Debug mode
 
 Top bar **Debug** toggle (off by default).
