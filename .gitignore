@@ -45,3 +45,5 @@ site/
 
 # Local scratch / one-off scripts (e.g. pop analyzers, debugging)
 scratch/
+
+portable/
