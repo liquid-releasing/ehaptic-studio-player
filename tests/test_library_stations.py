@@ -22,6 +22,7 @@ from app.library.channels import (
     STATIONS,
     StationKind,
     is_estim_station,
+    station_is_deliverable,
     station_display,
     station_from_folder,
     station_kind,
@@ -165,9 +166,32 @@ def test_the_display_label_names_the_station():
 
 # ── What the picker offers ───────────────────────────────────────────────────
 
-def test_the_picker_offers_every_estim_station():
+def test_only_a_station_with_a_transport_is_offered():
+    """A station is a channel set AND a transport. All three of these are
+    e-stim sets the synth understands, but ForgePlayer owns exactly one
+    transport — audio out a sound device — and FOC-Stim speaks serial. An
+    offered-but-undeliverable station would not fail quietly; it would play
+    its hotter-clamped channels out of the AUDIO dongle."""
+    assert not _is_device_target(_estim_set("estim3p"))
+    assert _is_device_target(_estim_set("focstim"))
+    assert _is_device_target(_estim_set("focstim4p"))
+
+
+def test_the_estim_kind_and_the_transport_are_separate_questions():
+    """Keep the two axes apart. All three remain e-stim sets — that is what
+    makes them candidates at all — and only the transport is missing, which
+    is what the Stations tab will supply."""
     for sid in ("estim3p", "focstim", "focstim4p"):
-        assert not _is_device_target(_estim_set(sid))
+        assert is_estim_station(sid)
+    assert station_is_deliverable("estim3p")
+    assert not station_is_deliverable("focstim")
+    assert not station_is_deliverable("focstim4p")
+
+
+def test_an_unknown_station_is_assumed_deliverable():
+    """Same fail-open rule as `is_estim_station`: a dead picker row is a much
+    cheaper mistake than silently dropping a station."""
+    assert station_is_deliverable("some_future_estim")
 
 
 def test_the_picker_hides_per_toy_stations():
@@ -186,12 +210,29 @@ def test_the_picker_still_hides_a_pre_station_toy_render():
     assert not _is_device_target(FunscriptSet(base_stem="Scene"))
 
 
-def test_a_scene_with_several_stations_must_ask():
-    """Their rig decides which clamping is right, and the difference is felt
-    rather than seen — so this is asked, never guessed."""
+def test_a_scene_asks_only_when_there_is_a_real_choice():
+    """One answer is not a question. With a single transport wired, a bundle
+    carrying estim3p + FOC-Stim has exactly one playable set, so activation
+    must not raise a modal with one radio button in it. The moment a second
+    transport lands this flips back by itself."""
     entry = SceneCatalogEntry(
         folder_path="/b", name="Scene",
         funscript_sets=[_estim_set("estim3p"), _estim_set("focstim")],
     )
-    assert entry.needs_funscript_set_choice
-    assert entry.is_ambiguous
+    assert entry.needs_funscript_set_choice is False
+
+
+def test_two_playable_sets_still_ask():
+    """The Magik case: station-less edit-variants, both on the audio path.
+    Narrowing to deliverable sets must not swallow the question it was
+    written to ask."""
+    entry = SceneCatalogEntry(
+        folder_path="/m", name="Magik",
+        funscript_sets=[
+            FunscriptSet(base_stem="Magik", channels={"alpha": "/m/a.funscript"}),
+            FunscriptSet(base_stem="Magik [E-Stim Edit]",
+                         channels={"alpha": "/m/b.funscript"}),
+        ],
+    )
+    assert entry.needs_funscript_set_choice is True
+    assert entry.is_ambiguous is True

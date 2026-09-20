@@ -153,15 +153,18 @@ def _stim_items(sc):
     return [sc.itemText(i) for i in range(sc.count())]
 
 
-def test_every_estim_station_is_offered_as_a_stim_source(qapp, tmp_path):
+def test_only_a_station_with_a_transport_is_offered(qapp, tmp_path):
+    """The combo offers what can actually reach hardware. ForgePlayer owns
+    one transport — audio — and FOC-Stim speaks serial, so listing it here
+    would promise a device this app cannot drive and in practice would send
+    its hotter-clamped channels out of the audio dongle."""
     entry = _bundle_scene(tmp_path, "estim3p", "focstim", "focstim4p")
     _, sc = _refresh(_win(entry, SelectionChoices(
         funscript_set=entry.funscript_sets[0])))
 
     items = "\n".join(_stim_items(sc))
     assert "E-Stim \u00b7 3-phase" in items
-    assert "FOC-Stim \u00b7 direct current control (experimental)" in items
-    assert "FOC-Stim \u00b7 4-phase (experimental)" in items
+    assert "FOC-Stim" not in items
 
 
 def test_a_station_the_synth_cannot_play_is_not_offered(qapp, tmp_path):

@@ -403,11 +403,37 @@ class StationInfo:
     label: str
     sublabel: str = ""
     kind: StationKind = StationKind.STROKER
+    audio_driven: bool = False
+    """True when the station is played by SYNTHESISING ITS CHANNELS TO AUDIO
+    and sending them out a sound device — which is the only transport
+    ForgePlayer owns today.
+
+    Mirrors `stim_audio` on FunscriptForge's Station, and FunscriptForge says
+    why: restim plays the alpha/beta pair out of the sound card as a stereo
+    control signal, which is the entire reason a stim WAV exists, while
+    "FOC-Stim speaks its own protocol and reads the channel funscripts
+    directly". So a station is two things — a channel set AND a transport —
+    and exactly one of the nine is a transport this app can drive. The rest
+    are readable, not yet playable; see `is_deliverable`."""
+
     experimental: bool = False
     """True when FunscriptForge marks the station's device limits UNVERIFIED
     (`forge/polish.py`: focstim/focstim4p carry a hotter rateLimit of 0.65 vs
     estim3p's 0.55). Surfaced in every picker label — a station whose clamping
     is unproven must never drive a rig without the user having seen that."""
+
+    @property
+    def is_deliverable(self) -> bool:
+        """True when ForgePlayer can actually get this station to hardware.
+
+        Today that means one thing: the audio transport. There is no serial,
+        HTTP or BLE output in this app, so a FOC-Stim or Handy station is data
+        it can read and not a device it can drive. Offering one as a stim
+        source would promise a transport that does not exist — and it would
+        not merely fail, it would route that station's hotter-clamped channels
+        out the AUDIO dongle instead (`feedback_forgeplayer_reporting_must_
+        match_actual`). This is what the Stations tab will widen."""
+        return self.audio_driven
 
     @property
     def display(self) -> str:
@@ -421,7 +447,8 @@ class StationInfo:
 # one restim actually consumes.
 STATIONS: dict[str, StationInfo] = {
     s.id: s for s in (
-        StationInfo("estim3p", "E-Stim", "3-phase", StationKind.ESTIM),
+        StationInfo("estim3p", "E-Stim", "3-phase", StationKind.ESTIM,
+                    audio_driven=True),
         StationInfo("focstim", "FOC-Stim", "direct current control",
                     StationKind.ESTIM, experimental=True),
         StationInfo("focstim4p", "FOC-Stim", "4-phase",
@@ -501,6 +528,18 @@ def is_estim_station(station: str) -> bool:
     if info is None:
         return True
     return info.kind is StationKind.ESTIM
+
+
+def station_is_deliverable(station: str) -> bool:
+    """True when ForgePlayer owns a transport for this station.
+
+    An UNKNOWN station is treated as deliverable for the same reason
+    `is_estim_station` treats it as playable: a station this build has not
+    heard of is likelier to be a new e-stim station than a new toy, and the
+    failure mode of guessing wrong here is a dead picker row rather than
+    silent data loss."""
+    info = STATIONS.get(station)
+    return True if info is None else info.is_deliverable
 
 
 def station_sort_key(station: str) -> tuple:

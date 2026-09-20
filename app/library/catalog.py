@@ -155,11 +155,22 @@ class FunscriptSet:
 
     @property
     def is_stim_playable(self) -> bool:
-        """True when the stim synth can play this set: an e-stim station, or
-        a station-less set (a plain scanned folder, which is every loose
-        funscript ForgePlayer has ever played)."""
-        from app.library.channels import is_estim_station
-        return True if not self.station else is_estim_station(self.station)
+        """True when ForgePlayer can actually DELIVER this set to hardware.
+
+        Two conditions, and the second is the one that bites: the station has
+        to be an e-stim set the synth understands, AND its transport has to be
+        one this app owns. Only the audio transport is wired, so of the three
+        e-stim stations a bundle ships, only `estim3p` can leave the machine —
+        FOC-Stim speaks serial. Offering the other two would not silently fail;
+        it would play their hotter-clamped channels out of the audio dongle.
+
+        A station-less set (every loose funscript ForgePlayer has ever played)
+        is playable by definition: it came from the audio path to begin with.
+        """
+        from app.library.channels import is_estim_station, station_is_deliverable
+        if not self.station:
+            return True
+        return is_estim_station(self.station) and station_is_deliverable(self.station)
 
     @property
     def representative_path(self) -> str | None:
@@ -335,13 +346,18 @@ class SceneCatalogEntry:
 
     @property
     def needs_funscript_set_choice(self) -> bool:
-        """True when the scene has multiple distinct funscript sets and the
-        user must pick one — either edit-variants (Magik-style) or, for a
-        `.forge` bundle, the same channels rendered for several device
-        stations. The station case is the one that must be ASKED rather than
-        guessed: the user's rig decides whether estim3p's or FOC-Stim's
-        clamping is the right one, and the difference is felt, not seen."""
-        return len(self.funscript_sets) > 1
+        """True when the user must pick between funscript sets ForgePlayer can
+        actually PLAY — edit-variants (Magik-style), or, once more than one
+        transport exists, which device station drives the rig.
+
+        Counts only `is_stim_playable` sets, because a question with one
+        possible answer is not a question. A current `.forge` carries nine
+        stations and exactly one of them (estim3p, the audio-driven set) has
+        a transport this app owns, so asking would mean opening a modal with
+        a single radio button on every activation. The other stations are not
+        hidden — they are what the Stations tab is being built to configure,
+        and this reopens by itself the moment a second transport lands."""
+        return len([f for f in self.funscript_sets if f.is_stim_playable]) > 1
 
     @property
     def needs_generation_variant_choice(self) -> bool:

@@ -101,8 +101,16 @@ def _assert_estim_set(entry, stem="Scene"):
     assert entry.default_funscript_set.station == "estim3p"
     assert entry.default_funscript_set.is_experimental_station is False
     assert by_station["focstim"].is_experimental_station is True
-    # …and the user is asked, rather than handed a silent pick.
-    assert entry.needs_funscript_set_choice is True
+
+    # …and only the station with a TRANSPORT is offered to play. All three
+    # are e-stim sets the synth understands, but ForgePlayer owns one output
+    # — audio — and FOC-Stim speaks serial, so the other two are read and
+    # kept, not played. One playable answer is not a question, so activation
+    # raises no modal; both flip back the moment a second transport lands.
+    assert [f.station for f in entry.funscript_sets if f.is_stim_playable] == [
+        "estim3p",
+    ]
+    assert entry.needs_funscript_set_choice is False
 
     # Per-toy renders (handy) carry no channels — nothing for the synth.
     assert "handy" not in by_station
