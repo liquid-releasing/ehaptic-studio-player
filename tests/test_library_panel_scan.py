@@ -104,15 +104,19 @@ def test_on_scan_done_empty_result_for_matching_root_clears_model(qapp):
     assert panel._model._all == []
 
 
-# ── Busy cursor while the walk runs ──────────────────────────────────────────
+# ── The panel stays usable while the walk runs ───────────────────────────────
 #
 # Dogfood 2026-09-16: pointing the library at a big external root took minutes,
 # and the static UI read as "root folder does not seem to be updating". The
-# cursor is the part people actually notice, so it spins for the duration.
+# first answer was a busy cursor for the duration.
 #
-# Qt's override cursor is a STACK. These tests exist mostly to guard the
-# balance: an unbalanced push strands the whole app under a permanent spinner,
-# and an unbalanced pop clobbers a cursor somebody else set.
+# That answer was wrong (2026-09-20). A spinning cursor says "wait, you can't
+# use this", and the scan now streams its results — the whole point being that
+# you CAN use it, on the scenes found so far, while the rest of the drive is
+# still being read. So the contract these tests guard is the opposite one: no
+# override cursor is ever pushed. It matters more than it looks, because Qt's
+# override cursor is an application-global STACK, and an unbalanced push
+# strands the whole app under a permanent spinner.
 
 def _override():
     from PySide6.QtWidgets import QApplication
@@ -121,11 +125,9 @@ def _override():
 
 @pytest.fixture(autouse=True)
 def _drain_override_cursors():
-    """Qt's override cursor is application-global and these tests deliberately
-    start scans that never deliver a result, so each one can leave a cursor
-    pushed. Drain the stack around every test — otherwise the leak shows up as
-    a failure in whichever test happens to run next, which is exactly how these
-    first failed."""
+    """Qt's override cursor is application-global, so a cursor left pushed by
+    another test would show up as a failure here. Drain the stack around every
+    test — which is also what proves these assertions are about this panel."""
     from PySide6.QtWidgets import QApplication
     while QApplication.overrideCursor() is not None:
         QApplication.restoreOverrideCursor()
@@ -134,61 +136,97 @@ def _drain_override_cursors():
         QApplication.restoreOverrideCursor()
 
 
-def test_the_cursor_spins_during_a_scan(qapp, tmp_path):
+def test_a_scan_never_blocks_the_pointer(qapp, tmp_path):
+    """THE change: results stream in, so the library is usable mid-scan and
+    must not be dressed up as busy."""
     panel = LibraryPanel()
     panel._root = str(tmp_path)
-    assert _override() is None
 
     panel._rescan()
     try:
-        assert _override() is not None, "no busy cursor while scanning"
+        assert _override() is None, "a busy cursor says 'you can't use this'"
     finally:
         panel._on_scan_done(str(tmp_path), [])
 
-
-def test_the_cursor_is_released_when_the_scan_lands(qapp, tmp_path):
-    panel = LibraryPanel()
-    panel._root = str(tmp_path)
-    panel._rescan()
-
-    panel._on_scan_done(str(tmp_path), [])
-
     assert _override() is None
 
 
-def test_a_stale_result_still_releases_the_cursor(qapp, tmp_path):
-    """The result is dropped, but the scan that owned the cursor has still
-    finished. Returning early without popping is how an app ends up stuck
-    showing a spinner forever."""
-    panel = LibraryPanel()
-    panel._root = str(tmp_path)
-    panel._rescan()
-
-    panel._on_scan_done("/some/other/root", [])
-
-    assert _override() is None
-
-
-def test_switching_to_a_missing_root_mid_scan_releases_the_cursor(qapp, tmp_path):
-    panel = LibraryPanel()
-    panel._root = str(tmp_path)
-    panel._rescan()
-
-    panel._root = str(tmp_path / "gone")     # e.g. the drive was unplugged
-    panel._rescan()
-
-    assert _override() is None
-
-
-def test_repeated_scans_do_not_stack_cursors(qapp, tmp_path):
-    """Two pushes and one pop would leave the spinner up forever. set_root()
-    calls _rescan() directly, so a second scan CAN start while one is in
-    flight even though the buttons are disabled."""
+def test_repeated_scans_leave_no_cursor_behind(qapp, tmp_path):
+    """set_root() calls _rescan() directly, so a second scan CAN start while
+    one is in flight even though the buttons are disabled."""
     panel = LibraryPanel()
     panel._root = str(tmp_path)
 
+    panel._rescan()
     panel._rescan()
     panel._rescan()
     panel._on_scan_done(str(tmp_path), [])
 
     assert _override() is None, "cursor stack left unbalanced"
+
+
+# ── Streaming results ────────────────────────────────────────────────────────
+
+def test_a_batch_puts_cards_on_screen_before_the_scan_finishes(qapp, tmp_path):
+    """Issue 1: "the user should be able to start selecting items it does
+    find". A batch has to reach the model, not just the log."""
+    panel = LibraryPanel()
+    panel._root = str(tmp_path)
+    panel._rescan()
+
+    panel._on_scan_batch(str(tmp_path), [_entry("found early")], 1, 9, "A", False)
+
+    assert [e.name for e in panel._model._all] == ["found early"]
+
+
+def test_a_stale_batch_is_dropped(qapp, tmp_path):
+    """A scan of the root the user just navigated away from must not push its
+    findings into the list they are now looking at."""
+    panel = LibraryPanel()
+    panel._root = str(tmp_path)
+    panel._rescan()
+
+    panel._on_scan_batch("/some/other/root", [_entry("wrong root")], 1, 9, "A", False)
+
+    assert panel._model._all == []
+
+
+def test_the_final_result_replaces_what_streamed_in(qapp, tmp_path):
+    """The batches build a provisional list; a merge or a rename late in the
+    walk can change a card that streamed in early, so `done` is authoritative."""
+    panel = LibraryPanel()
+    panel._root = str(tmp_path)
+    panel._rescan()
+    panel._on_scan_batch(str(tmp_path), [_entry("provisional")], 1, 2, "A", False)
+
+    panel._on_scan_done(str(tmp_path), [_entry("final")])
+
+    assert [e.name for e in panel._model._all] == ["final"]
+
+
+def test_progress_is_reported_for_a_listener_outside_the_panel(qapp, tmp_path):
+    """The control window shows this in its header, where it is visible from
+    every tab — the library panel is not the only place a user waits."""
+    panel = LibraryPanel()
+    panel._root = str(tmp_path)
+    seen = []
+    panel.scan_progress.connect(lambda *a: seen.append(a))
+    panel._rescan()
+
+    panel._on_scan_batch(str(tmp_path), [_entry("one")], 3, 40, "Clutch", False)
+
+    assert seen[-1] == (3, 40, "Clutch", 1)
+
+
+def test_starting_a_scan_supersedes_the_one_running(qapp, tmp_path):
+    """The generation counter is what a job walking a slow drive polls to
+    learn it should stop. If it never moves, an abandoned scan reads the whole
+    disk before it gives up."""
+    panel = LibraryPanel()
+    panel._root = str(tmp_path)
+
+    panel._rescan()
+    first = panel._scan_generation
+    panel._rescan()
+
+    assert panel._scan_generation != first

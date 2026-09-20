@@ -26,6 +26,7 @@ import os
 import subprocess
 import time
 from enum import Enum
+from typing import Callable
 
 from PySide6.QtCore import (
     QAbstractListModel, QEvent, QModelIndex, QObject, QPoint, QRect,
@@ -44,7 +45,8 @@ from PySide6.QtWidgets import (
 
 from app.library import (
     SceneCatalogEntry,
-    scan_library_root,
+    iter_library_root,
+    library_root_folders,
 )
 from app.library.channels import GENERATION_BADGES, DeviceGeneration
 from app.library.pins import has_pin
@@ -185,6 +187,31 @@ class LibraryModel(QAbstractListModel):
         """Replace all entries and re-apply filter."""
         self.beginResetModel()
         self._all = list(entries)
+        self._rebuild_visible_unguarded()
+        self.endResetModel()
+
+    def append(self, entries: list[SceneCatalogEntry]) -> None:
+        """Add entries found so far by a scan that is still running.
+
+        A full reset rather than an incremental insert: the visible list is
+        sorted by name, so a new card can land anywhere in it, and a scan
+        that renamed an already-shown card (de-duplication qualifies the
+        loser with its subfolder) needs the rows repainted anyway. Resets
+        are cheap next to the disk walk producing them, and they cost the
+        view its selection — which is why this is only called with entries
+        to add, never on an empty batch.
+        """
+        if not entries:
+            return
+        self.beginResetModel()
+        self._all.extend(entries)
+        self._rebuild_visible_unguarded()
+        self.endResetModel()
+
+    def refresh_rows(self) -> None:
+        """Re-sort and repaint without changing membership — for when a scan
+        renamed a card that is already on screen."""
+        self.beginResetModel()
         self._rebuild_visible_unguarded()
         self.endResetModel()
 
@@ -471,17 +498,39 @@ class LibraryCardDelegate(QStyledItemDelegate):
 # slow, not the whole app unresponsive.
 
 class _ScanSignals(QObject):
+    # Entries found so far by ONE folder of the walk, emitted while the scan
+    # is still running: (root, new entries, folders done, folders total,
+    # folder just scanned, whether an already-emitted entry was renamed).
+    batch = Signal(str, list, int, int, str, bool)
     done = Signal(str, list)  # (root the scan was for, entries)
 
 
 class _ScanJob(QRunnable):
-    def __init__(self, root: str, signals: _ScanSignals) -> None:
+    """Walk a root on a worker thread, reporting scenes as they are found.
+
+    `generation` is the panel's scan counter as of the moment this job was
+    started. The panel bumps it whenever a newer scan supersedes this one, so
+    `is_current()` going false is this job's signal to stop walking — a scan
+    of a slow external drive would otherwise keep reading (and keep emitting)
+    long after the user pointed the library somewhere else.
+    """
+
+    def __init__(
+        self, root: str, signals: "_ScanSignals",
+        generation: int = 0,
+        is_current: "Callable[[int], bool] | None" = None,
+    ) -> None:
         super().__init__()
         self._root = root
         self._signals = signals
+        self._generation = generation
+        self._is_current = is_current
+
+    def _superseded(self) -> bool:
+        return self._is_current is not None and not self._is_current(self._generation)
 
     def run(self) -> None:  # noqa: D401 — QRunnable entry point
-        """Walk the root, reporting how long it took and what it found.
+        """Walk the root, reporting progress and how long it took.
 
         Instrumented because a slow scan is indistinguishable from a broken
         one in a bug report. A tester pointed the library at a root holding a
@@ -490,12 +539,28 @@ class _ScanJob(QRunnable):
         between `library.root_changed` and the cards appearing — so
         "root folder does not seem to be updating" was unanswerable from a log
         (2026-09-16). Duration + entry count turn that into a one-line answer.
+
+        Results stream out per folder (`batch`) rather than only at the end,
+        so cards become clickable while the rest of the drive is still being
+        read. `done` still fires with the complete list — a late-arriving
+        rename or merge means the final list is the authoritative one.
         """
         started = time.time()
-        DebugLog.record("library.scan_started", root=self._root)
+        total = len(library_root_folders(self._root)) + 1  # +1 = the root itself
+        DebugLog.record("library.scan_started", root=self._root, folders=total)
         failed = None
+        entries: list = []
+        seen = 0
         try:
-            entries = scan_library_root(self._root)
+            for folder, fresh, acc in iter_library_root(
+                self._root, should_cancel=self._superseded,
+            ):
+                seen += 1
+                entries = acc.scenes
+                self._signals.batch.emit(
+                    self._root, list(fresh), seen, total, folder,
+                    acc.renamed_existing,
+                )
         except Exception as exc:  # noqa: BLE001 — a bad root must not kill the pool
             entries = []
             failed = repr(exc)
@@ -504,6 +569,8 @@ class _ScanJob(QRunnable):
             DebugLog.record(
                 "library.scan_done", root=self._root,
                 entries=len(entries), seconds=elapsed,
+                folders_scanned=seen, folders_total=total,
+                cancelled=self._superseded(),
                 with_funscripts=sum(
                     1 for e in entries if getattr(e, "funscript_sets", None)
                 ),
@@ -513,7 +580,7 @@ class _ScanJob(QRunnable):
                 "library.scan_failed", root=self._root,
                 seconds=elapsed, error=failed,
             )
-        self._signals.done.emit(self._root, entries)
+        self._signals.done.emit(self._root, list(entries))
 
 
 # ── Panel widget ──────────────────────────────────────────────────────────────
@@ -529,6 +596,11 @@ class LibraryPanel(QWidget):
     scene_activated                = Signal(object)   # SceneCatalogEntry
     scene_change_picks_requested   = Signal(object)   # SceneCatalogEntry
     root_changed                   = Signal(str)      # absolute path
+    # Live scan progress, for whoever wants to show it outside this panel —
+    # the control window puts it in the header, where it is visible from
+    # every tab: (folders done, folders total, folder name, scenes found).
+    scan_progress                  = Signal(int, int, str, int)
+    scan_finished                  = Signal(int)      # scenes found
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
@@ -541,11 +613,13 @@ class LibraryPanel(QWidget):
         self._scan_pool = QThreadPool(self)
         self._scan_pool.setMaxThreadCount(1)
         self._scan_signals = _ScanSignals(self)
+        self._scan_signals.batch.connect(self._on_scan_batch)
         self._scan_signals.done.connect(self._on_scan_done)
-        # Tracks whether WE pushed the busy cursor, so it is popped exactly
-        # once. setOverrideCursor/restoreOverrideCursor is a STACK — an
-        # unbalanced push leaves the whole app stuck showing a spinner.
-        self._scan_cursor_active = False
+        # Bumped for every scan started. A running job reads it to notice it
+        # has been superseded and stop walking mid-drive; batches already in
+        # flight are dropped by the root check in the slots.
+        self._scan_generation = 0
+        self._scan_running = False
         self._build_ui()
 
     # ── Public API ──
@@ -775,60 +849,78 @@ class LibraryPanel(QWidget):
         if folder:
             self.set_root(folder)
 
-    def _end_scan_cursor(self) -> None:
-        """Pop the busy cursor if this panel pushed one. Idempotent, because
-        Qt's override-cursor stack punishes an unbalanced pop as badly as an
-        unbalanced push."""
-        if self._scan_cursor_active:
-            QApplication.restoreOverrideCursor()
-            self._scan_cursor_active = False
-
     def _rescan(self) -> None:
+        # Supersede whatever is running: the generation bump is what a scan
+        # already walking a slow drive polls to know it should stop.
+        self._scan_generation += 1
         if not self._root or not os.path.isdir(self._root):
-            # Nothing to walk — and if a previous scan's cursor is still up
-            # (root switched to a missing drive mid-scan), drop it.
-            self._end_scan_cursor()
+            self._scan_running = False
             self._model.load([])
+            self.scan_progress.emit(0, 0, "", 0)
             return
         # Scan runs on a worker thread (see _ScanJob) — a root on a
         # spun-down/disconnected drive can take a long time to even list,
-        # and that used to block the whole app. Buttons disable so a second
-        # click can't queue a redundant scan while this one is in flight.
+        # and that used to block the whole app. Results now stream back
+        # folder by folder, so cards appear and become clickable while the
+        # rest of the drive is still being read; only the two buttons that
+        # would START ANOTHER SCAN are disabled while one is in flight.
+        #
+        # No busy cursor. The panel used to push one for the duration, but a
+        # spinning cursor means "wait, you can't use this" — and the whole
+        # point of streaming the results is that you can. Progress now says
+        # what is happening, in words, in the header.
         self._pick_btn.setEnabled(False)
         self._rescan_btn.setEnabled(False)
-        # Name the folder and warn that it can take a while. "Scanning…" alone
-        # reads as "nothing is happening" once a big or external root pushes
-        # the walk past a few seconds — which is exactly how a tester read it.
+        self._scan_running = True
+        self._model.load([])
         self._count_label.setText(
-            f"Scanning {os.path.basename(self._root.rstrip(os.sep)) or self._root}"
-            f" — large or external drives can take a few minutes…"
+            f"Scanning {os.path.basename(self._root.rstrip(os.sep)) or self._root}…"
         )
-        # Spin the cursor while the walk runs. The label says a scan is under
-        # way, but a tester watching a big external root read the static UI as
-        # "nothing is happening" (2026-09-16) — a moving cursor is the part
-        # people actually notice. BusyCursor (arrow + spinner) rather than
-        # WaitCursor (spinner alone) because the scan is off the GUI thread:
-        # the rest of the app really is usable meanwhile.
-        if not self._scan_cursor_active:
-            QApplication.setOverrideCursor(Qt.CursorShape.BusyCursor)
-            self._scan_cursor_active = True
-        self._scan_pool.start(_ScanJob(self._root, self._scan_signals))
+        generation = self._scan_generation
+        self.scan_progress.emit(0, 0, "", 0)
+        self._scan_pool.start(_ScanJob(
+            self._root, self._scan_signals, generation,
+            lambda g: g == self._scan_generation,
+        ))
+
+    @Slot(str, list, int, int, str, bool)
+    def _on_scan_batch(
+        self, root: str, entries: list, done: int, total: int,
+        folder: str, renamed_existing: bool,
+    ) -> None:
+        """One folder of an in-flight scan came back. Show what it found."""
+        if root != self._root:
+            return  # stale — the root changed again before this batch arrived
+        self._model.append(entries)
+        if renamed_existing and not entries:
+            # De-duplication qualified a card that is already on screen. No
+            # new rows, but the one showing needs its new name painted.
+            self._model.refresh_rows()
+        self._update_count()
+        self._count_label.setText(
+            f"{self._model.rowCount()} shown · scanning {folder}… "
+            f"({done} of {total})"
+        )
+        self.scan_progress.emit(done, total, folder, len(self._model._all))
 
     @Slot(str, list)
     def _on_scan_done(self, root: str, entries: list) -> None:
-        # Pop the cursor FIRST, ahead of every early return below. A stale
-        # result still means the scan that owned the cursor has finished, and
-        # leaving it pushed would strand the app under a permanent spinner.
-        self._end_scan_cursor()
         self._pick_btn.setEnabled(True)
         self._rescan_btn.setEnabled(True)
+        self._scan_running = False
         if root != self._root:
             DebugLog.record(
                 "library.scan_dropped", root=root, current_root=self._root,
                 reason="the root changed again before this scan returned",
             )
             return  # stale — the root changed again before this scan returned
+        # Load the final list even though the batches already built one: it
+        # is the authoritative answer, and a merge or a rename late in the
+        # walk can change a card that streamed in early.
         self._model.load(entries)
+        self._update_count()
+        self.scan_progress.emit(0, 0, "", len(entries))
+        self.scan_finished.emit(len(entries))
 
     def _update_count(self) -> None:
         total = len(self._model._all)

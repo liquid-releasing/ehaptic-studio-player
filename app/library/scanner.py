@@ -25,8 +25,8 @@ from __future__ import annotations
 
 import os
 import re
-from collections import Counter
 from pathlib import Path
+from typing import Callable
 
 from app.library.catalog import (
     AudioVariant,
@@ -966,6 +966,236 @@ def _merge_scene_into(dst: SceneCatalogEntry, src: SceneCatalogEntry) -> None:
         dst.is_video_only = False
 
 
+class LibraryAccumulator:
+    """Fold scene folders into the finished library list ONE AT A TIME.
+
+    The whole-root walk used to do its merging, de-duplication and
+    name-disambiguation in a final pass over every scene it had found, which
+    meant the list only existed once the last folder had been read. On a big
+    or external root that is minutes of a spinner with nothing to click.
+
+    This holds the same three rules as incremental state, so a caller can
+    feed folders in and read a correct list back at any point:
+
+      * **merge** same-work cards living in different folders — first-seen
+        card is primary, later ones fold into it;
+      * **de-duplicate** display names, qualifying the subfolder-originating
+        card with its subfolder (a root-level card keeps the bare name);
+      * preserve **order**: root-level scenes first, then each child folder
+        in sorted order, exactly as the batch pass produced.
+
+    `add()` returns only the entries that are NEW to the list, so a UI can
+    append them. Qualifying a name can also rename an entry handed out by an
+    earlier `add()` — the objects are shared, so the rename is visible to a
+    caller holding the old reference, but it must repaint to see it. That is
+    what `renamed_existing` reports.
+    """
+
+    def __init__(self, root: Path) -> None:
+        self._root = root
+        self.scenes: list[SceneCatalogEntry] = []
+        # Merge bookkeeping: work key -> the primary card for that work.
+        self._merged: dict[str, SceneCatalogEntry] = {}
+        # Disambiguation bookkeeping: display name as first seen -> the cards
+        # that claimed it. Kept under the ORIGINAL name so a later collision
+        # can still find (and qualify) the card that got there first.
+        self._by_name: dict[str, list[SceneCatalogEntry]] = {}
+        self.renamed_existing = False
+
+    def add(self, incoming: "list[SceneCatalogEntry]") -> "list[SceneCatalogEntry]":
+        """Fold a folder's scenes in. Returns the newly-added entries."""
+        self.renamed_existing = False
+        fresh: list[SceneCatalogEntry] = []
+        for s in incoming:
+            mk = _merge_work_key(s)
+            if mk is not None and mk in self._merged:
+                # Same work, different folder — fold into the card already
+                # showing it rather than adding a second tile for it.
+                _merge_scene_into(self._merged[mk], s)
+                continue
+            if mk is not None:
+                self._merged[mk] = s
+            self._disambiguate(s)
+            self.scenes.append(s)
+            fresh.append(s)
+        return fresh
+
+    def _disambiguate(self, s: SceneCatalogEntry) -> None:
+        """Qualify `s` (and any earlier claimant) if its name is taken."""
+        original = s.name
+        prior = self._by_name.setdefault(original, [])
+        if prior:
+            # Second or later card wanting this name. Qualify it, and go back
+            # for the ones already in the list — the batch pass qualified
+            # every colliding card, not just the newcomers.
+            self._qualify(s)  # newcomer; it has not been handed out yet
+            for earlier in prior:
+                if self._qualify(earlier):
+                    self.renamed_existing = True
+        prior.append(s)
+
+    def _qualify(self, s: SceneCatalogEntry) -> bool:
+        """Prefix a scene's name with its subfolder. True if it changed.
+
+        A root-level card keeps its bare name — it is the one the user is
+        most likely to recognise, and the subfolder copies are what need
+        telling apart.
+        """
+        try:
+            rel = Path(s.folder_path).relative_to(self._root)
+        except ValueError:
+            return False
+        if not rel.parts or rel.parts == (".",):
+            return False  # a root-level card keeps the bare name
+        sub = rel.parts[0]
+        if s.name == sub or s.name.startswith(f"{sub} / "):
+            return False
+        s.name = f"{sub} / {s.name}"
+        return True
+
+
+def _scan_root_level(root_path: Path) -> list[SceneCatalogEntry]:
+    """Scenes made of files living DIRECTLY in the root folder.
+
+    Supports the flat-dump case where the user drops everything into one
+    folder. Under the funscript-first model these are ordinary cards, not
+    buried admin noise. `name_single_by_folder=False` so a lone root work
+    keeps its own name rather than the root folder's.
+    """
+    return scan_scene_titles(
+        root_path, name_single_by_folder=False, include_standalone=True)
+
+
+def _scan_child_folder(child: Path) -> list[SceneCatalogEntry]:
+    """Every scene card that a single level-2 folder contributes.
+
+    Level 3 = subdirectories of a scene folder. Each becomes its OWN card,
+    except `.forge` working dirs (flattened by scan_scene_folder), companion
+    script/audio folders and HandBrake re-encode folders (already folded into
+    the parent).
+    """
+    def _split(entries):
+        return ([e for e in entries if not e.is_video_only],
+                [e for e in entries if e.is_video_only])
+
+    out: list[SceneCatalogEntry] = []
+
+    # Top-level scenes of this folder (loose media directly inside it).
+    child_h, child_v = _split(scan_scene_titles(child, include_standalone=True))
+
+    # Level 3: a nested subfolder can hold the scene (Clutch's videos in
+    # a subfolder, the_unit's 'Edited'). A script/audio-only companion
+    # was already folded into the parent, so skip those.
+    grand: list[SceneCatalogEntry] = []
+    try:
+        for gc in sorted(child.iterdir()):
+            if not gc.is_dir() or gc.name.startswith("."):
+                continue
+            if _is_export_bundle_dir(gc.name) or _is_companion_subfolder(gc):
+                continue
+            if _is_reencode_subfolder(gc):
+                continue  # handbrake re-encodes already folded into parent
+            grand.extend(scan_scene_titles(gc, include_standalone=True))
+    except OSError:
+        pass
+    grand_h, grand_v = _split(grand)
+
+    # HAPTIC scenes drive the curated view's names. If the folder itself
+    # is a haptic scene, nested haptic scenes read as belonging to it;
+    # if the scene lives entirely in ONE subfolder, name it by the parent
+    # folder (rough root naming: 'Clutch', not 'Clutch / hd').
+    if child_h:
+        out.extend(child_h)
+        for s in grand_h:
+            s.name = f"{child.name} / {s.name}"
+        out.extend(grand_h)
+    elif len(grand_h) == 1:
+        grand_h[0].name = child.name
+        out.extend(grand_h)
+    elif grand_h:
+        for s in grand_h:
+            s.name = f"{child.name} / {s.name}"
+        out.extend(grand_h)
+
+    # Standalone-video cards ride along tagged (hidden by default view).
+    # Prefix them with the subfolder name so they read as belonging to it
+    # and don't look like bare duplicates of a root-level card of the same
+    # work (user rule: include the subfolder name). Skip the prefix when
+    # the card is already the folder's own name (a lone video folder).
+    for s in child_v:
+        if s.name != child.name:
+            s.name = f"{child.name} / {s.name}"
+    out.extend(child_v)
+    for s in grand_v:
+        s.name = f"{child.name} / {s.name}"
+    out.extend(grand_v)
+    return out
+
+
+def library_root_folders(root: str | os.PathLike) -> list[Path]:
+    """The level-2 folders `scan_library_root` will walk, in scan order.
+
+    Listed separately so a caller can show real progress ("folder 7 of 120")
+    before the walk starts. One `iterdir` of the root — cheap next to the
+    per-folder scans, which stat every file inside.
+    """
+    root_path = Path(root).resolve()
+    if not root_path.is_dir():
+        return []
+    try:
+        children = sorted(root_path.iterdir())
+    except OSError:
+        return []
+    out: list[Path] = []
+    for child in children:
+        if not child.is_dir():
+            continue
+        if child.name.startswith("."):
+            continue  # hidden/working dir — never scan (user rule)
+        if _is_export_bundle_dir(child.name):
+            continue  # standalone FSF export — opened via the importer
+        out.append(child)
+    return out
+
+
+def iter_library_root(
+    root: str | os.PathLike,
+    should_cancel: "Callable[[], bool] | None" = None,
+):
+    """Walk a library root, yielding results folder by folder.
+
+    Yields `(folder_name, new_entries, accumulator)` once per scanned
+    folder — `new_entries` is what that folder ADDED to the library (it can
+    be empty, and it is not the same as what the folder contains: a card that
+    merges into an earlier one adds nothing). `accumulator.scenes` is the
+    correct full list at every yield, so a caller can stop early and still
+    have a usable library.
+
+    The root's own loose files are scanned first, as `(root.name, ...)` —
+    both so the flat-dump case shows something immediately, and because the
+    batch pass put root scenes at the front of the list and merge treats the
+    first-seen card as primary. Order matters; this preserves it.
+
+    `should_cancel` is polled between folders, so an abandoned scan stops at
+    the next folder boundary rather than running to the end of a slow drive.
+    """
+    root_path = Path(root).resolve()
+    if not root_path.is_dir():
+        return
+
+    acc = LibraryAccumulator(root_path)
+    yield root_path.name, acc.add(_scan_root_level(root_path)), acc
+
+    for child in library_root_folders(root_path):
+        if should_cancel is not None and should_cancel():
+            return
+        try:
+            found = _scan_child_folder(child)
+        except OSError:
+            found = []
+        yield child.name, acc.add(found), acc
+
+
 def scan_library_root(root: str | os.PathLike) -> list[SceneCatalogEntry]:
     """Walk a registered library root to find scene folders.
 
@@ -981,123 +1211,16 @@ def scan_library_root(root: str | os.PathLike) -> list[SceneCatalogEntry]:
     Level-1 files living directly in the root are also scanned as a 'virtual'
     scene named after the root folder — supports the flat-dump use case where
     the user drops everything into one folder.
+
+    This is `iter_library_root` run to completion. There is deliberately only
+    one walk: a separate batch implementation would be free to drift from the
+    streaming one, and the two disagreeing about what is in the library is
+    exactly the kind of bug nobody reports clearly.
     """
-    root_path = Path(root).resolve()
-    if not root_path.is_dir():
-        return []
-
-    scenes: list[SceneCatalogEntry] = []
-
-    def _split(entries):
-        return ([e for e in entries if not e.is_video_only],
-                [e for e in entries if e.is_video_only])
-
-    try:
-        for child in sorted(root_path.iterdir()):
-            if not child.is_dir():
-                continue
-            if child.name.startswith("."):
-                continue  # hidden/working dir — never scan (user rule)
-            if _is_export_bundle_dir(child.name):
-                continue  # standalone FSF export — opened via the importer
-
-            # Top-level scenes of this folder (loose media directly inside it).
-            child_h, child_v = _split(scan_scene_titles(child, include_standalone=True))
-
-            # Level 3: a nested subfolder can hold the scene (Clutch's videos in
-            # a subfolder, the_unit's 'Edited'). A script/audio-only companion
-            # was already folded into the parent, so skip those.
-            grand: list[SceneCatalogEntry] = []
-            try:
-                for gc in sorted(child.iterdir()):
-                    if not gc.is_dir() or gc.name.startswith("."):
-                        continue
-                    if _is_export_bundle_dir(gc.name) or _is_companion_subfolder(gc):
-                        continue
-                    if _is_reencode_subfolder(gc):
-                        continue  # handbrake re-encodes already folded into parent
-                    grand.extend(scan_scene_titles(gc, include_standalone=True))
-            except OSError:
-                pass
-            grand_h, grand_v = _split(grand)
-
-            # HAPTIC scenes drive the curated view's names. If the folder itself
-            # is a haptic scene, nested haptic scenes read as belonging to it;
-            # if the scene lives entirely in ONE subfolder, name it by the parent
-            # folder (rough root naming: 'Clutch', not 'Clutch / hd').
-            if child_h:
-                scenes.extend(child_h)
-                for s in grand_h:
-                    s.name = f"{child.name} / {s.name}"
-                scenes.extend(grand_h)
-            elif len(grand_h) == 1:
-                grand_h[0].name = child.name
-                scenes.extend(grand_h)
-            elif grand_h:
-                for s in grand_h:
-                    s.name = f"{child.name} / {s.name}"
-                scenes.extend(grand_h)
-
-            # Standalone-video cards ride along tagged (hidden by default view).
-            # Prefix them with the subfolder name so they read as belonging to it
-            # and don't look like bare duplicates of a root-level card of the same
-            # work (user rule: include the subfolder name). Skip the prefix when
-            # the card is already the folder's own name (a lone video folder).
-            for s in child_v:
-                if s.name != child.name:
-                    s.name = f"{child.name} / {s.name}"
-            scenes.extend(child_v)
-            for s in grand_v:
-                s.name = f"{child.name} / {s.name}"
-            scenes.extend(grand_v)
-    except OSError:
+    acc = None
+    for _folder, _fresh, acc in iter_library_root(root):
         pass
-
-    # Loose files living directly in the root are their own scenes too. Under the
-    # funscript-first model haptic loose works are no longer buried as "admin
-    # noise" (Magik Number 3, ZerO game, …); loose unscripted videos ride along
-    # as standalone-video cards. name_single_by_folder=False so a lone root work
-    # keeps its own name rather than the root folder's.
-    root_scenes = scan_scene_titles(
-        root_path, name_single_by_folder=False, include_standalone=True)
-    for i, entry in enumerate(root_scenes):
-        scenes.insert(i, entry)
-
-    # Merge same-work cards that live in DIFFERENT folders (a loose render at
-    # root + a render subfolder) into one — a work appearing twice reads as a
-    # duplicate. The first-seen card is primary (root scenes come first, so the
-    # loose card keeps its clean name and the subfolder renders fold in).
-    merged: dict[str, SceneCatalogEntry] = {}
-    deduped: list[SceneCatalogEntry] = []
-    for s in scenes:
-        mk = _merge_work_key(s)
-        if mk is not None and mk in merged:
-            _merge_scene_into(merged[mk], s)
-        else:
-            if mk is not None:
-                merged[mk] = s
-            deduped.append(s)
-    scenes = deduped
-
-    # Disambiguate exact duplicate display names — the same work loose at root
-    # AND inside a subfolder reads as two identical tiles. Qualify the
-    # subfolder-originating card with its subfolder name; the root-level copy
-    # keeps the bare name (user rule: include the subfolder name).
-    name_counts = Counter(s.name for s in scenes)
-    for s in scenes:
-        if name_counts[s.name] <= 1:
-            continue
-        try:
-            rel = Path(s.folder_path).relative_to(root_path)
-        except ValueError:
-            continue
-        if not rel.parts or rel.parts == (".",):
-            continue  # a root-level card keeps the bare name
-        sub = rel.parts[0]
-        if s.name != sub and not s.name.startswith(f"{sub} / "):
-            s.name = f"{sub} / {s.name}"
-
-    return scenes
+    return list(acc.scenes) if acc is not None else []
 
 
 # ── Helper: strip variant tokens from a video stem to get the scene base ──────

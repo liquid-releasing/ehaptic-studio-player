@@ -339,6 +339,8 @@ class ControlWindow(QMainWindow):
         self._tabs = QTabWidget()
 
         self._library_panel = LibraryPanel()
+        # Connect progress BEFORE the root restore below, which starts a scan.
+        self._library_panel.scan_progress.connect(self._on_library_scan_progress)
         self._library_panel.scene_activated.connect(self._on_scene_activated)
         self._library_panel.scene_change_picks_requested.connect(
             lambda entry: self._on_scene_activated(entry, force_picker=True)
@@ -3744,9 +3746,14 @@ class ControlWindow(QMainWindow):
         scene.
         """
         bar = QWidget()
-        h = QHBoxLayout(bar)
+        outer = QVBoxLayout(bar)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(2)
+        row = QWidget()
+        h = QHBoxLayout(row)
         h.setContentsMargins(0, 0, 0, 0)
         h.setSpacing(6)
+        outer.addWidget(row)
 
         h.addWidget(QLabel("Session:"))
         self._session_name = QLineEdit("Untitled Session")
@@ -3831,7 +3838,44 @@ class ControlWindow(QMainWindow):
         # (beta) so a user can tick Debug, reproduce a bug, and Export a log.
         # (DebugLog also self-prunes ~/.forgeplayer to the last N on enable.)
 
+        # ── Background-activity line ────────────────────────────────────
+        # Sits under the debug cluster, top-right, and is part of the shell
+        # rather than of any tab — so a library scan started on Library is
+        # still visibly running while the user is over on Live or Setup.
+        # Hidden when idle; an empty reserved strip reads as broken chrome.
+        status_row = QHBoxLayout()
+        status_row.setContentsMargins(0, 0, 0, 0)
+        status_row.addStretch()
+        self._activity_label = QLabel("")
+        self._activity_label.setStyleSheet("color: #7cc4ff; font-size: 11px;")
+        self._activity_label.setVisible(False)
+        status_row.addWidget(self._activity_label)
+        outer.addLayout(status_row)
+
         return bar
+
+    def _on_library_scan_progress(
+        self, done: int, total: int, folder: str, found: int,
+    ) -> None:
+        """Show what the library walk is doing, in the header.
+
+        The count is the point. "Scanning…" on its own is what a tester read
+        as "nothing is happening" (2026-09-16) — a folder count that climbs,
+        and a scene count that climbs with it, is the difference between a
+        slow scan and a broken one WITHOUT opening a debug log. And the cards
+        it has already found are on screen and clickable while this runs, so
+        this is progress, not a wait.
+        """
+        if total <= 0 or done >= total:
+            self._activity_label.setVisible(False)
+            self._activity_label.setText("")
+            return
+        name = folder if len(folder) <= 38 else folder[:37] + "…"
+        self._activity_label.setText(
+            f"Scanning library — folder {done} of {total} "
+            f"({found} scene{'' if found == 1 else 's'} so far) · {name}"
+        )
+        self._activity_label.setVisible(True)
 
     @staticmethod
     def _make_slot_data() -> dict:
