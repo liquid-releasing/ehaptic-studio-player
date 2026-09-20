@@ -9,10 +9,11 @@ plays ``media/`` rather than a channel set — ForgePlayer's stations are
 FunscriptForge's nine PLUS this one.
 
 Its **scene audio** output is here, including the second duplicate port. The
-monitor half — which screens, crop and the graphics adapter — is still in
-Setup, and moves here in a later step. Each control lives in exactly ONE place
-while both tabs are live: a setting with a widget on each tab is two sources of
-truth, and that is the divergence this whole migration is meant to avoid.
+monitor half — which screens, crop and the graphics adapter — stays in Setup,
+**deferred to a later version by decision** rather than by omission. Each
+control lives in exactly ONE place while both tabs are live: a setting with a
+widget on each tab is two sources of truth, and that is the divergence this
+whole migration is meant to avoid.
 """
 
 from __future__ import annotations
@@ -85,9 +86,9 @@ class VideoStationPanel(StationPanel):
 
     def _pending_note(self) -> QLabel:
         note = QLabel(
-            "Screens, crop and the graphics adapter are still on the Setup "
-            "tab. They move here next, one at a time, so nothing is ever "
-            "adjustable from two places at once."
+            "Screens, crop and the graphics adapter are on the Setup tab. "
+            "They stay there for now — moving them is a later version, so "
+            "nothing is ever adjustable from two places at once."
         )
         note.setWordWrap(True)
         note.setStyleSheet("color: #6b7280; font-size: 11px;")

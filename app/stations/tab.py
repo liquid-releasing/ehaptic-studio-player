@@ -15,6 +15,9 @@ hidden — see `pending.py` for why absence would read as data loss.
 
 from __future__ import annotations
 
+import os
+import sys
+
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QButtonGroup, QFrame, QHBoxLayout, QLabel, QScrollArea, QStackedWidget,
@@ -36,6 +39,30 @@ STATION_ORDER: tuple[str, ...] = (
     "handy", "ossm", "lovense", "vacuglide",
     "shaker",
 )
+
+def planned_stations_selectable() -> bool:
+    """Whether a station with no transport can be opened.
+
+    A shipped build must not offer a page that leads nowhere — a button for a
+    feature that doesn't exist reads as a fault the user should be able to
+    fix. Running from source it stays open, because that is where the work
+    happens.
+
+    The chips themselves are NEVER hidden, in either build. A `.forge` carries
+    nine stations and ForgePlayer plays one; a row that showed only the
+    playable one would read as "FunscriptForge made something ForgePlayer
+    threw away", which is exactly the impression the collapse bug left
+    (`project_forgeplayer_station_collapse`). Visible-but-disabled says the
+    true thing: it exists, it is coming, it is not your setup that's wrong.
+
+    `FORGEPLAYER_SHOW_PLANNED=1` forces them open, for dogfooding a frozen
+    build before a station's transport ships.
+    """
+    override = os.environ.get("FORGEPLAYER_SHOW_PLANNED", "").strip()
+    if override:
+        return override not in ("0", "false", "no")
+    return not getattr(sys, "frozen", False)
+
 
 # A dot per state, in the icon row. Colour carries the same information as the
 # word beneath it — never colour alone.
@@ -96,7 +123,12 @@ class StationsTab(QWidget):
         self._status_line.setStyleSheet("color: #9ba3c4; font-size: 11px;")
         root.addWidget(self._status_line)
 
-        self._select(0)
+        first = next(
+            (i for i, sid in enumerate(STATION_ORDER)
+             if self._chips[sid].isEnabled()),
+            0,
+        )
+        self._select(first)
 
     def _make_panel(self, station_id: str) -> StationPanel:
         """One line per station. Adding a real transport means swapping the
@@ -142,9 +174,31 @@ class StationsTab(QWidget):
         chip.setMinimumWidth(104)
         chip.setMinimumHeight(64)
         chip.setText(f"{panel.title()}\n{panel.subtitle()}")
-        chip.setToolTip(panel.status().detail)
         chip.setStyleSheet(self._chip_style(panel.ember()))
+        if (panel.status().state is StationState.NO_TRANSPORT
+                and not planned_stations_selectable()):
+            chip.setEnabled(False)
+        chip.setToolTip(self._chip_tooltip(panel))
         return chip
+
+    def _chip_tooltip(self, panel: StationPanel) -> str:
+        """The one place a chip's tooltip is decided.
+
+        It was set here AND again on every refresh, and refresh won — so a
+        disabled chip's explanation was written and immediately overwritten
+        by the generic status line, which is the only text that would have
+        told the user their channels are not being discarded.
+        """
+        status = panel.status()
+        if (status.state is StationState.NO_TRANSPORT
+                and not planned_stations_selectable()):
+            return (
+                f"{panel.title()} isn't playable from ForgePlayer yet. "
+                "Your scene's channels for it are read and kept — there is "
+                "no output to send them by."
+            )
+        _, word = _STATE_DOT.get(status.state, ("#6b7280", ""))
+        return status.detail or word
 
     @staticmethod
     def _chip_style(ember: str) -> str:
@@ -181,9 +235,9 @@ class StationsTab(QWidget):
             status = panel.status()
             chip = self._chips.get(station_id)
             if chip is not None:
-                colour, word = _STATE_DOT.get(
+                colour, _word = _STATE_DOT.get(
                     status.state, ("#6b7280", ""))
-                chip.setToolTip(status.detail or word)
+                chip.setToolTip(self._chip_tooltip(panel))
                 chip.setStyleSheet(
                     self._chip_style(panel.ember())
                     + f"QToolButton {{ border-left: 3px solid {colour}; }}"

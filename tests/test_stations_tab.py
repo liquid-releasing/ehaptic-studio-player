@@ -20,6 +20,8 @@ Two properties are load-bearing and both are asserted here:
 
 from __future__ import annotations
 
+import sys
+
 import pytest
 from PySide6.QtWidgets import QComboBox, QGroupBox, QHBoxLayout, QLabel
 
@@ -27,7 +29,9 @@ from app.library.catalog import FunscriptSet, SceneCatalogEntry, VideoVariant
 from app.stations.base import StationHost, StationPanel, StationState
 from app.stations.estim import EstimStationPanel
 from app.stations.pending import PendingStationPanel
-from app.stations.tab import STATION_ORDER, StationsTab
+from app.stations.tab import (
+    STATION_ORDER, StationsTab, planned_stations_selectable,
+)
 from app.stations.video import VideoStationPanel
 
 
@@ -277,3 +281,60 @@ def test_a_panel_copes_with_a_host_that_offers_nothing(qapp):
     host._combos = {}
     panel = EstimStationPanel(host)
     assert panel.status().state is StationState.NOT_CONFIGURED
+
+
+# ── What a shipped build offers ──────────────────────────────────────────────
+#
+# "In our shipping version, we should either hide or disable the buttons for
+# the planned features." Disable, not hide — and the distinction is the whole
+# argument (see `planned_stations_selectable`).
+
+def test_planned_stations_are_selectable_from_source(tab):
+    """Running from source is where the work on them happens."""
+    widget, _ = tab
+    assert planned_stations_selectable()
+    assert widget._chips["focstim"].isEnabled()
+
+
+def test_a_shipped_build_disables_a_station_it_cannot_play(qapp, monkeypatch):
+    """A button for a feature that doesn't exist reads as a fault the user
+    should be able to fix. Disabled says otherwise."""
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.delenv("FORGEPLAYER_SHOW_PLANNED", raising=False)
+    assert not planned_stations_selectable()
+
+    widget = StationsTab(FakeHost(ports={"haptic1": "dongle"}))
+    assert not widget._chips["focstim"].isEnabled()
+    assert not widget._chips["handy"].isEnabled()
+    # The ones it CAN play stay live.
+    assert widget._chips["estim3p"].isEnabled()
+    assert widget._chips["video"].isEnabled()
+
+
+def test_a_shipped_build_still_shows_every_station(qapp, monkeypatch):
+    """Hidden would read as "FunscriptForge made something ForgePlayer threw
+    away" — the exact impression the collapse bug left. The chip stays, and
+    its tooltip says the channels are read and kept."""
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.delenv("FORGEPLAYER_SHOW_PLANNED", raising=False)
+
+    widget = StationsTab(FakeHost(ports={"haptic1": "dongle"}))
+    assert set(widget._chips) == set(STATION_ORDER)
+    tip = widget._chips["focstim"].toolTip()
+    assert "read and kept" in tip
+
+
+def test_a_shipped_build_opens_on_a_station_it_can_play(qapp, monkeypatch):
+    """Landing on a disabled page would be a dead end on first open."""
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.delenv("FORGEPLAYER_SHOW_PLANNED", raising=False)
+
+    widget = StationsTab(FakeHost(ports={"haptic1": "dongle"}))
+    assert widget._chips[widget.current_station_id()].isEnabled()
+
+
+def test_the_override_opens_them_in_a_frozen_build(qapp, monkeypatch):
+    """For dogfooding a real build before a transport ships."""
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setenv("FORGEPLAYER_SHOW_PLANNED", "1")
+    assert planned_stations_selectable()
