@@ -9,6 +9,36 @@ Ideas and future features, roughly grouped by phase (not strictly ordered).
 
 ---
 
+## `.forge` bundle — renditions and completion (reader side)
+
+FunscriptForge is adding two fields to the `ffmeta` manifest. ForgePlayer is
+the consumer that makes the first one worth having. Spec:
+`funscriptforge/internal/DESIGN_forge_bundle_renditions_and_completion.md`.
+
+- [ ] **Read `renditions`** — a scene can carry several video files at
+  different sizes (`Best Of.4k25.mp4`, `Best Of.1080p25.mp4`). Offer a
+  quality picker. Each entry has its own relink key plus width/height/fps, so
+  the picker can be labelled without opening any file.
+
+  ⚠ **Treat the list as candidates, not promises.** Someone will be sent the
+  1080p only, and their bundle will still name the 4K. Offer what resolves on
+  disk, fall back to `media`, and never fail to open a bundle because a
+  rendition is missing.
+
+  A per-scene picker is the minimum; a global "prefer 1080p" preference with
+  a per-scene override is probably what a user actually wants, and needs no
+  format change.
+
+- [ ] **Surface `completion`** (optional) — `{state, at, by}` marks a scene
+  the author considers finished. Could distinguish finished scenes in the
+  library. Must gate nothing.
+
+⚠ **Timing.** `.forge` files have not been released to ForgePlayer users yet,
+so this can land as a breaking change cheaply. Once bundles are in users'
+hands it cannot.
+
+---
+
 ## Phase 1 — Sync Foundation (in progress)
 
 alpha
